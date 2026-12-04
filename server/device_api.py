@@ -8,6 +8,7 @@ and transcripts are never logged.
 import io
 import logging
 import re
+import time
 import wave
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict
@@ -19,6 +20,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from channel.device_channel import ChannelNotReady, DeviceChannel
+from provider.tasks.base import get_task_provider
 
 if TYPE_CHECKING:
     from core.context import SharedContext
@@ -27,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 4000
 MAX_WAIT_SECONDS = 25
+MAX_TODAY_TASKS = 30
 _CLIENT_MSG_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
 
@@ -173,6 +176,32 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
         if client_msg_id is not None:
             outbox.remember(device, client_msg_id, {"status": status, "body": result})
         return JSONResponse(result, status_code=status)
+
+    @router.get("/today")
+    async def today(device: str = Depends(device_id)) -> dict:
+        provider = get_task_provider(context.config, context.mcp_hub)
+        try:
+            tasks = await provider.list_today(limit=MAX_TODAY_TASKS)
+        except Exception as e:
+            logger.error("Device today tasks failed: %s", e)
+            raise DeviceApiError(502, "tasks_unavailable") from None
+        return {
+            "tasks": [
+                {"id": t.id, "title": t.content, "due": t.due_date, "done": t.is_completed}
+                for t in tasks[:MAX_TODAY_TASKS]
+            ],
+            "generated_at": time.time(),
+        }
+
+    @router.post("/tasks/{task_id}/complete", status_code=204)
+    async def complete_task(task_id: str, device: str = Depends(device_id)) -> Response:
+        provider = get_task_provider(context.config, context.mcp_hub)
+        try:
+            await provider.complete(task_id)
+        except Exception as e:
+            logger.error("Device task completion failed: %s", e)
+            raise DeviceApiError(502, "tasks_unavailable") from None
+        return Response(status_code=204)
 
     return router
 
