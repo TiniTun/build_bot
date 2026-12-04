@@ -5,7 +5,10 @@ configured devices. Errors are JSON ``{"error": "<code>"}``. Tokens, audio bytes
 and transcripts are never logged.
 """
 
+import io
 import logging
+import re
+import wave
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 4000
 MAX_WAIT_SECONDS = 25
+_CLIENT_MSG_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
 
 
 class DeviceApiError(Exception):
@@ -115,7 +119,79 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
         cursor = found[-1].id if found else after
         return {"messages": [asdict(m) for m in found], "cursor": cursor}
 
+    @router.post("/voice")
+    async def voice(request: Request, device: str = Depends(device_id)) -> Response:
+        voice_cfg = channel.config.voice
+        transcriber = channel.transcriber
+        if not voice_cfg.enabled or transcriber is None:
+            raise DeviceApiError(503, "voice_disabled")
+
+        client_msg_id = request.headers.get("x-client-msg-id")
+        if client_msg_id is not None and not _CLIENT_MSG_ID_RE.match(client_msg_id):
+            raise DeviceApiError(400, "bad_request")
+        if client_msg_id is not None:
+            remembered = outbox.recall(device, client_msg_id)
+            if remembered is not None:
+                return JSONResponse(remembered["body"], status_code=remembered["status"])
+
+        max_bytes = voice_cfg.max_file_size_mb * 1024 * 1024
+        length_header = request.headers.get("content-length")
+        if length_header is None:
+            raise DeviceApiError(411, "length_required")
+        try:
+            length = int(length_header)
+        except ValueError:
+            raise DeviceApiError(400, "bad_request") from None
+        if length > max_bytes:
+            raise DeviceApiError(413, "too_large")
+        body = await request.body()
+        if len(body) > max_bytes:
+            raise DeviceApiError(413, "too_large")
+
+        duration = _wav_duration_seconds(body)
+        if duration is None:
+            raise DeviceApiError(400, "bad_audio")
+        if duration > voice_cfg.max_duration_seconds:
+            raise DeviceApiError(413, "too_long")
+
+        try:
+            transcript = await transcriber.transcribe(
+                body, filename="voice.wav", content_type="audio/wav"
+            )
+        except Exception as e:
+            # Log the provider error, never the audio or a transcript.
+            logger.error("Device voice transcription failed: %s", e)
+            raise DeviceApiError(502, "transcription_failed") from None
+        transcript = (transcript or "").strip()
+
+        cursor = outbox.last_id(device)
+        if not transcript:
+            status, result = 200, {"accepted": False, "transcript": "", "cursor": cursor}
+        else:
+            await _submit(channel, device, transcript)
+            status, result = 202, {"accepted": True, "transcript": transcript, "cursor": cursor}
+        if client_msg_id is not None:
+            outbox.remember(device, client_msg_id, {"status": status, "body": result})
+        return JSONResponse(result, status_code=status)
+
     return router
+
+
+def _wav_duration_seconds(body: bytes) -> float | None:
+    """Return the duration of a PCM WAV body, or ``None`` if it is not usable audio."""
+    try:
+        with wave.open(io.BytesIO(body), "rb") as w:
+            rate = w.getframerate()
+            frame_bytes = w.getsampwidth() * w.getnchannels()
+            # Count the frames actually present: a truncated upload may claim more.
+            frames = len(w.readframes(w.getnframes())) // frame_bytes if frame_bytes else 0
+    except Exception:
+        # wave raises several unrelated types (wave.Error, EOFError, struct.error...)
+        # on malformed input; any of them means the body is not usable audio.
+        return None
+    if rate <= 0 or frames <= 0:
+        return None
+    return frames / rate
 
 
 async def _submit(channel: DeviceChannel, device: str, text: str) -> None:
