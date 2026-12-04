@@ -63,6 +63,7 @@ def compute_backoff_ms(retry_count: int) -> int:
 PLATFORM_LIMITS: dict[str, float] = {
     "telegram": 4096,
     "cli": float("inf"),  # no limit
+    "device": float("inf"),  # one outbox message per reply; the device pages it
 }
 
 

@@ -2,10 +2,13 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Awaitable
-from typing import Generic, TypeVar, Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from core.events import EventSource
-from utils.config import Config
+from utils.config import Config, VoiceConfig
+
+if TYPE_CHECKING:
+    from provider.audio.base import AudioTranscriber
 
 
 T = TypeVar("T", bound=EventSource)
@@ -42,25 +45,43 @@ class Channel(ABC, Generic[T]):
     @staticmethod
     def from_config(config: Config) -> list["Channel[Any]"]:
         """Create channel instances from configuration."""
-        # Inline imports to avoid circular dependency
+        # Inline imports to avoid circular dependency. The device module is
+        # imported unconditionally so EventSource.from_string can parse stored
+        # device sources even when the channel is disabled.
+        from channel.device_channel import DeviceChannel
+        from channel.device_outbox import DeviceOutbox
         from channel.telegram_channel import TelegramChannel
 
         channels: list["Channel[Any]"] = []
         channel_config = config.channels
         if channel_config.telegram and channel_config.telegram.enabled:
             telegram = channel_config.telegram
-            transcriber = None
-            voice = telegram.voice
-            if voice.enabled and voice.provider == "openai":
-                # Lazy import keeps the openai SDK optional unless voice is on.
-                from provider.audio.openai_transcriber import OpenAITranscriber
-
-                api_key = voice.api_key or config.llm.api_key
-                transcriber = OpenAITranscriber(
-                    api_key=api_key,
-                    model=voice.model,
-                    request_timeout_seconds=voice.request_timeout_seconds,
-                )
+            transcriber = build_transcriber(telegram.voice, config)
             channels.append(TelegramChannel(telegram, transcriber=transcriber))
 
+        if channel_config.device and channel_config.device.enabled:
+            device = channel_config.device
+            channels.append(
+                DeviceChannel(
+                    device,
+                    DeviceOutbox(config.event_path / "device"),
+                    transcriber=build_transcriber(device.voice, config),
+                )
+            )
+
         return channels
+
+
+def build_transcriber(voice: VoiceConfig, config: Config) -> "AudioTranscriber | None":
+    """Build the speech-to-text provider for a channel's voice config, if enabled."""
+    if not (voice.enabled and voice.provider == "openai"):
+        return None
+    # Lazy import keeps the openai SDK optional unless voice is on.
+    from provider.audio.openai_transcriber import OpenAITranscriber
+
+    api_key = voice.api_key or config.llm.api_key
+    return OpenAITranscriber(
+        api_key=api_key,
+        model=voice.model,
+        request_timeout_seconds=voice.request_timeout_seconds,
+    )

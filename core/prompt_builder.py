@@ -134,6 +134,11 @@ class PromptBuilder:
         if source.is_agent:
             return "You are running as a dispatched subagent. Your response will be sent to main agent."
         elif source.is_platform:
+            if source.platform_name == "device":
+                return (
+                    "You are responding via device: a small e-paper screen. Reply in plain text "
+                    "with no markdown or tables, in at most 3 short sentences unless asked for more."
+                )
             return f"You are responding via {source.platform_name}."
         else:
             raise ValueError(f"Unknown source type: {source}")

@@ -50,8 +50,10 @@ class ChannelWorker(Worker):
                     )
                     return
 
-                # Set default delivery source only on first non-CLI platform message
-                if source.is_platform and source.platform_name != "cli":
+                # Set default delivery source only on the first platform message
+                # from a chat platform. CLI and device terminals never take over
+                # delivery of cron reminders and other unaddressed messages.
+                if source.is_platform and source.platform_name not in ("cli", "device"):
                     if not self.context.config.default_delivery_source:
                         source_str_value = str(source)
                         self.context.config.set_runtime(
