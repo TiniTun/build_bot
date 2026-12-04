@@ -9,7 +9,7 @@ The included workspace is not an empty demo. It contains a user-facing coordinat
 ## What it can do
 
 - Run with any model supported by [LiteLLM](https://docs.litellm.ai/docs/providers), including OpenAI-compatible endpoints and Anthropic models.
-- Receive requests from CLI, Telegram, and WebSocket clients.
+- Receive requests from CLI, Telegram, WebSocket clients, and HTTP device terminals.
 - Handle Telegram text, voice messages, shared locations, and confirmation buttons.
 - Split work between multiple agents with different prompts, models, tools, and permissions.
 - Search and read the web, work with files, execute shell commands, and run skill-owned scripts.
@@ -231,15 +231,59 @@ The server exposes `ws://127.0.0.1:8005/ws` by default. Send a JSON object with 
 
 The connection receives typed event objects. An assistant reply has `"type": "OutboundEvent"`; use its `source`, `session_id`, and `content` fields to associate it with the client conversation.
 
-To listen outside the host, change the API bind address:
+The WebSocket endpoint does not implement authentication, so it only serves clients on the same host: a connection from any address other than `127.0.0.1` or `::1` is closed with code `1008`, even when `api.host` is a LAN address. Browser pages are accepted only from `http(s)://localhost` or `127.0.0.1` origins. For remote access, run an authenticated reverse proxy on the same host.
+
+### Device terminals
+
+A hardware terminal (for example an ESP32 e-paper board with a microphone) can talk to the bot over HTTP under `/device/v1`. The device uploads 16 kHz mono WAV recordings or short text commands and polls for replies; speech-to-text, the agent, and task access all stay in the bot. Each device has its own agent session, separate from Telegram, and a device never becomes `default_delivery_source`, so cron reminders keep going to your chat platform.
 
 ```yaml
 api:
-  host: 0.0.0.0
+  host: 0.0.0.0        # listen on the LAN so the device can reach the bot
   port: 8005
+
+channels:
+  enabled: true
+  device:
+    enabled: true
+    devices:
+      - id: desk                                # ^[a-z0-9-]{1,32}$
+        token: change-me-to-24+-random-chars    # at least 24 characters
+    voice:
+      enabled: true
+      provider: openai
+      model: gpt-4o-mini-transcribe
+      max_file_size_mb: 20
+      max_duration_seconds: 300
 ```
 
-The WebSocket endpoint does not currently implement authentication. Keep it on loopback or put it behind an authenticated reverse proxy; do not expose port `8005` directly to the public internet.
+The device API is plain HTTP and the bearer token is its only protection: anyone who can watch the network can read it. Use it on a trusted home network only. Generate a token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+Every request needs `Authorization: Bearer <token>`; errors are JSON `{"error": "<code>"}`. Replies are stored in a per-device outbox under `<event_path>/device/` (the last 200 messages survive restarts) and are stripped of markdown.
+
+```bash
+# Check the connection and token; returns the device id, voice status and outbox cursor
+curl -s -H "Authorization: Bearer $TOKEN" http://bot.local:8005/device/v1/health
+
+# Send a voice note; the response carries the transcript and the cursor to poll after.
+# Retrying with the same X-Client-Msg-Id returns the first result without running the agent again.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: audio/wav" \
+  -H "X-Client-Msg-Id: note-0001" --data-binary @note.wav http://bot.local:8005/device/v1/voice
+
+# Send a text command, e.g. the answer to a confirmation prompt
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"text": "/confirm <id>"}' http://bot.local:8005/device/v1/text
+
+# Long-poll for replies after a cursor (waits up to 25 s); confirmation prompts carry
+# ready-made "confirm" and "reject" commands to send back through /text
+curl -s -H "Authorization: Bearer $TOKEN" "http://bot.local:8005/device/v1/messages?after=0&wait=25"
+
+# Today's tasks from the configured task provider, without the LLM
+curl -s -H "Authorization: Bearer $TOKEN" http://bot.local:8005/device/v1/today
+
+# Mark a task done
+curl -s -X POST -H "Authorization: Bearer $TOKEN" http://bot.local:8005/device/v1/tasks/<task-id>/complete
+```
 
 ### Scheduled jobs and proactive messages
 
@@ -516,13 +560,15 @@ The image runs the long-lived server as an unprivileged user with uid `10001`. A
 
 ### Standalone image
 
-Prepare `default_workspace/config.user.yaml` as described in the quick start. For access to the published WebSocket port, set:
+Prepare `default_workspace/config.user.yaml` as described in the quick start. For access to the published port, set:
 
 ```yaml
 api:
   host: 0.0.0.0
   port: 8005
 ```
+
+Inside a container the WebSocket client address is the Docker gateway, not loopback, so `/ws` refuses it; the device API is unaffected.
 
 Build and run the container:
 
@@ -543,7 +589,7 @@ The checked-in [`compose.yaml`](compose.yaml) is the production contract for the
 
 Before the first deployment:
 
-1. Configure `default_workspace/config.user.yaml`, including `api.host: 0.0.0.0` when WebSocket access is needed.
+1. Configure `default_workspace/config.user.yaml`, including `api.host: 0.0.0.0` when the published port is needed.
 2. Enable the `mcp.servers.movies_db` example from `default_workspace/config.example.yaml`.
 3. Make `default_workspace` writable by uid `10001` on Linux.
 4. Ensure the separate `movies_db` service is reachable as `movies-db:8765` on the `mcp_internal` network and exposes `/health`.
@@ -660,7 +706,8 @@ uv run build-bot --workspace ./default_workspace server
 - If a provider tool is missing, verify its provider block, global capability allowlist, and the target agent's `allowed_capabilities`.
 - If a scheduled job runs but sends nothing, configure `default_delivery_source` and keep the corresponding channel enabled.
 - If Telegram ignores a user, compare their numeric ID with `allowed_user_ids`.
-- If WebSocket works locally but not remotely, check `api.host`, the firewall, and the authenticated reverse proxy.
+- If WebSocket works locally but not remotely, that is by design: `/ws` only serves loopback clients. Put an authenticated reverse proxy on the same host.
+- If a device gets `401`, compare its token with `channels.device.devices`; if it gets `503 not_ready`, check that `channels.enabled` and `channels.device.enabled` are both true.
 
 ## Architecture
 
