@@ -32,6 +32,20 @@ class OutboxMessage:
     reject: str | None = None
 
 
+_MESSAGE_FIELDS = {"id", "ts", "text", "confirm", "reject"}
+
+
+def _is_valid_message(raw: dict) -> bool:
+    """A stored message must have exactly the known fields with the right types."""
+    return (
+        set(raw) <= _MESSAGE_FIELDS
+        and type(raw.get("id")) is int
+        and isinstance(raw.get("ts"), (int, float))
+        and isinstance(raw.get("text"), str)
+        and all(isinstance(raw.get(k), (str, type(None))) for k in ("confirm", "reject"))
+    )
+
+
 class DeviceOutbox:
     def __init__(self, root: Path, keep: int = 200) -> None:
         self.root = Path(root)
@@ -126,10 +140,10 @@ class DeviceOutbox:
         messages: list[OutboxMessage] = []
         path = self._messages_path(device_id)
         for raw in self._read_lines(path):
-            try:
-                messages.append(OutboxMessage(**raw))
-            except TypeError:
+            if not _is_valid_message(raw):
                 logger.warning("Skipping malformed outbox entry in %s", path.name)
+                continue
+            messages.append(OutboxMessage(**raw))
         return messages
 
     @staticmethod

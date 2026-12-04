@@ -180,6 +180,22 @@ class DeviceWiringTests(unittest.TestCase):
         self.assertEqual(set_calls, [])
         self.assertEqual([(e.content, str(e.source)) for e in published], [("hi", "platform-device:desk")])
 
+    def test_channel_worker_callback_reraises_after_logging(self):
+        async def publish(event):
+            raise RuntimeError("eventbus down")
+
+        channel = DeviceChannel(device_config(), DeviceOutbox(Path(self._tmp.name) / "o"))
+        context = SimpleNamespace(
+            channels=[channel],
+            config=SimpleNamespace(default_delivery_source="platform-telegram:1:1"),
+            routing_table=SimpleNamespace(get_or_create_session_id=lambda source: "sess-1"),
+            eventbus=SimpleNamespace(publish=publish),
+        )
+        worker = ChannelWorker(context)  # type: ignore[arg-type]
+        with self.assertLogs("server.ChannelWorker", level="ERROR"):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(worker._create_callback("device")("hi", DeviceEventSource("desk")))
+
     def test_prompt_hint_for_device(self):
         builder = PromptBuilder(SimpleNamespace(config=SimpleNamespace(timezone=None)))  # type: ignore[arg-type]
         self.assertEqual(

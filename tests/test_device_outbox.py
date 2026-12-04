@@ -58,6 +58,17 @@ class DeviceOutboxTests(OutboxTestBase, unittest.TestCase):
             self.assertEqual([m.text for m in again.after("desk", 0)], ["a"])
         self.assertEqual(again.append("desk", "b").id, 2)
 
+    def test_line_with_wrong_field_types_is_skipped(self):
+        box = DeviceOutbox(self.root)
+        box.append("desk", "a")
+        with (self.root / "desk.jsonl").open("a") as fh:
+            fh.write('{"id": "5", "ts": 1.0, "text": "bad"}\n')
+            fh.write('{"id": 6, "ts": 1.0, "text": null}\n')
+        again = DeviceOutbox(self.root)
+        with self.assertLogs("channel.device_outbox", level="WARNING"):
+            self.assertEqual([m.text for m in again.after("desk", 0)], ["a"])
+        self.assertEqual(again.last_id("desk"), 1)
+
     def test_remember_recall(self):
         box = DeviceOutbox(self.root)
         box.remember("desk", "abc12345", {"transcript": "hi", "cursor": 0})

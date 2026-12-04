@@ -1,5 +1,6 @@
 """Tests for the ``/device/v1`` auth, health, text and message routes."""
 
+import asyncio
 import time
 import unittest
 from types import SimpleNamespace
@@ -49,6 +50,16 @@ class DeviceApiTests(DeviceApiTestBase, unittest.TestCase):
         self.assertEqual(self.seen, [])
 
     def test_text_when_channel_not_running_is_503(self):
+        with self.assertLogs("server.device_api", level="WARNING"):
+            r = self.client.post("/device/v1/text", json={"text": "hi"}, headers=DESK)
+        self.assertEqual((r.status_code, r.json()), (503, {"error": "not_ready"}))
+
+    def test_text_dropped_by_channel_worker_is_503(self):
+        async def failing(text, source):
+            raise RuntimeError("eventbus down")
+
+        self.client.portal.start_task_soon(self.channel.run, failing)
+        self.client.portal.call(asyncio.sleep, 0)
         with self.assertLogs("server.device_api", level="WARNING"):
             r = self.client.post("/device/v1/text", json={"text": "hi"}, headers=DESK)
         self.assertEqual((r.status_code, r.json()), (503, {"error": "not_ready"}))

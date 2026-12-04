@@ -5,6 +5,7 @@ configured devices. Errors are JSON ``{"error": "<code>"}``. Tokens, audio bytes
 and transcripts are never logged.
 """
 
+import asyncio
 import io
 import logging
 import re
@@ -40,6 +41,15 @@ class DeviceApiError(Exception):
         super().__init__(code)
         self.status = status
         self.code = code
+
+
+_Outcome = tuple[int, dict] | DeviceApiError
+
+
+def _unwrap(outcome: _Outcome) -> tuple[int, dict]:
+    if isinstance(outcome, DeviceApiError):
+        return outcome.status, {"error": outcome.code}
+    return outcome
 
 
 def error_response(status: int, code: str) -> JSONResponse:
@@ -79,6 +89,7 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
     if channel is None:
         return None
     outbox = channel.outbox
+    in_flight: dict[tuple[str, str], asyncio.Future[_Outcome]] = {}
     router = APIRouter(prefix="/device/v1", route_class=_DeviceRoute)
 
     def device_id(request: Request) -> str:
@@ -132,11 +143,50 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
         client_msg_id = request.headers.get("x-client-msg-id")
         if client_msg_id is not None and not _CLIENT_MSG_ID_RE.match(client_msg_id):
             raise DeviceApiError(400, "bad_request")
-        if client_msg_id is not None:
-            remembered = outbox.recall(device, client_msg_id)
-            if remembered is not None:
-                return JSONResponse(remembered["body"], status_code=remembered["status"])
+        if client_msg_id is None:
+            status, result = await process_voice(request, device)
+            return JSONResponse(result, status_code=status)
 
+        remembered = outbox.recall(device, client_msg_id)
+        if remembered is not None:
+            return JSONResponse(remembered["body"], status_code=remembered["status"])
+
+        # A retry can arrive while the first upload is still being transcribed:
+        # it waits for that attempt and gets the same answer instead of running again.
+        key = (device, client_msg_id)
+        pending = in_flight.get(key)
+        if pending is not None:
+            try:
+                status, result = _unwrap(await asyncio.shield(pending))
+            except asyncio.CancelledError:
+                if not pending.cancelled():
+                    raise
+                # The first attempt died without an answer; the device may retry.
+                raise DeviceApiError(503, "not_ready") from None
+            return JSONResponse(result, status_code=status)
+
+        future: asyncio.Future[_Outcome] = asyncio.get_running_loop().create_future()
+        in_flight[key] = future
+        try:
+            outcome: _Outcome = await process_voice(request, device)
+        except DeviceApiError as exc:
+            outcome = exc
+        except BaseException:
+            future.cancel()  # unblock duplicates waiting on this attempt
+            raise
+        finally:
+            in_flight.pop(key, None)
+        future.set_result(outcome)
+        status, result = _unwrap(outcome)
+        # Failures are not remembered, so the device may retry them.
+        if not isinstance(outcome, DeviceApiError):
+            outbox.remember(device, client_msg_id, {"status": status, "body": result})
+        return JSONResponse(result, status_code=status)
+
+    async def process_voice(request: Request, device: str) -> tuple[int, dict]:
+        voice_cfg = channel.config.voice
+        transcriber = channel.transcriber
+        assert transcriber is not None
         max_bytes = voice_cfg.max_file_size_mb * 1024 * 1024
         length_header = request.headers.get("content-length")
         if length_header is None:
@@ -169,13 +219,9 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
 
         cursor = outbox.last_id(device)
         if not transcript:
-            status, result = 200, {"accepted": False, "transcript": "", "cursor": cursor}
-        else:
-            await _submit(channel, device, transcript)
-            status, result = 202, {"accepted": True, "transcript": transcript, "cursor": cursor}
-        if client_msg_id is not None:
-            outbox.remember(device, client_msg_id, {"status": status, "body": result})
-        return JSONResponse(result, status_code=status)
+            return 200, {"accepted": False, "transcript": "", "cursor": cursor}
+        await _submit(channel, device, transcript)
+        return 202, {"accepted": True, "transcript": transcript, "cursor": cursor}
 
     @router.get("/today")
     async def today(device: str = Depends(device_id)) -> dict:
@@ -228,4 +274,9 @@ async def _submit(channel: DeviceChannel, device: str, text: str) -> None:
         await channel.submit(device, text)
     except ChannelNotReady:
         logger.warning("Device %s sent a message while the device channel is not running", device)
+        raise DeviceApiError(503, "not_ready") from None
+    except Exception as e:
+        # The channel worker could not route or publish the message; the device
+        # must not be told it was accepted.
+        logger.warning("Device %s message was not accepted: %s", device, type(e).__name__)
         raise DeviceApiError(503, "not_ready") from None

@@ -74,6 +74,9 @@ class ChannelWorker(Worker):
 
             except Exception as e:
                 self.logger.error(f"Error processing message from {platform}: {e}")
+                # Let the channel know the message was not accepted. Telegram
+                # guards every call; the device API answers 503 instead of 202.
+                raise
 
         return callback
 
