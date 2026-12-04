@@ -95,8 +95,8 @@ class LLMConfig(BaseModel):
         return v
 
 
-class TelegramVoiceConfig(BaseModel):
-    """Telegram voice-message transcription configuration.
+class VoiceConfig(BaseModel):
+    """Voice transcription configuration shared by the Telegram and device channels.
 
     ``api_key`` may be null; the channel falls back to ``llm.api_key`` only when
     ``provider`` is ``openai``. Limits guard cost and latency before download.
@@ -111,13 +111,17 @@ class TelegramVoiceConfig(BaseModel):
     request_timeout_seconds: int = Field(default=60, gt=0)
 
 
+# Backward-compatible name: the voice config used to be Telegram-only.
+TelegramVoiceConfig = VoiceConfig
+
+
 class TelegramConfig(BaseModel):
     """Telegram platform configuration."""
 
     enabled: bool = True
     bot_token: str
     allowed_user_ids: list[str] = Field(default_factory=list)
-    voice: TelegramVoiceConfig = Field(default_factory=TelegramVoiceConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
 
 
 class BraveWebSearchConfig(BaseModel):
@@ -148,11 +152,37 @@ class SourceSessionConfig(BaseModel):
     session_id: str
 
 
+class DeviceEntry(BaseModel):
+    """One hardware terminal allowed to talk to the bot over ``/device/v1``."""
+
+    id: str = Field(pattern=r"^[a-z0-9-]{1,32}$")
+    token: str = Field(min_length=24)
+
+
+class DeviceChannelConfig(BaseModel):
+    """Device (hardware terminal) channel configuration."""
+
+    enabled: bool = False
+    devices: list[DeviceEntry] = Field(default_factory=list)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
+
+    @model_validator(mode="after")
+    def devices_must_be_unique(self) -> "DeviceChannelConfig":
+        ids = [d.id for d in self.devices]
+        if len(ids) != len(set(ids)):
+            raise ValueError("channels.device.devices: duplicate device id")
+        tokens = [d.token for d in self.devices]
+        if len(tokens) != len(set(tokens)):
+            raise ValueError("channels.device.devices: two devices share a token")
+        return self
+
+
 class ChannelConfig(BaseModel):
     """Channel configuration."""
 
     enabled: bool = False
     telegram: TelegramConfig | None = None
+    device: DeviceChannelConfig | None = None
 
 
 class ApiConfig(BaseModel):

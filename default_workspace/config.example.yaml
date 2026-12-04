@@ -69,6 +69,23 @@ default_agent: pickle
 #       max_file_size_mb: 20            # reject larger voice files (OpenAI upload cap)
 #       max_duration_seconds: 300       # reject longer voice notes before download
 #       request_timeout_seconds: 60     # transcription request timeout
+#   # Device terminals (e.g. an e-paper voice board) talk to /device/v1 with a
+#   # bearer token. Reaching the bot from the LAN needs `api.host: 0.0.0.0`;
+#   # it is plain HTTP, so the token is the only protection.
+#   device:
+#     enabled: false
+#     devices:
+#       - id: desk                                # ^[a-z0-9-]{1,32}$
+#         token: change-me-to-24+-random-chars    # at least 24 characters
+#     # Device audio is 16 kHz mono WAV; ffmpeg is not needed.
+#     voice:
+#       enabled: false
+#       provider: openai
+#       model: gpt-4o-mini-transcribe
+#       api_key: null                   # null reuses llm.api_key for provider=openai
+#       max_file_size_mb: 20
+#       max_duration_seconds: 300
+#       request_timeout_seconds: 60
 
 # external_tools:
 #   email:
