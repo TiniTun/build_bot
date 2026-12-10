@@ -145,7 +145,9 @@ uv run ruff format .
 - `InboundEvent` is external work entering the system; `OutboundEvent` is platform delivery; `DispatchEvent` / `DispatchResultEvent` are internal agent-to-agent work.
 - Cron dispatches should avoid emitting empty final outbound messages; delivery should skip and ack empty non-error content.
 - For Telegram routing bugs, verify source-session mappings against `.history/index.jsonl`, not only `config.runtime.yaml`.
-- Confirm-required tools write pending actions; `/confirm <id>` executes through a permissive registry, `/reject <id>` discards.
+- Confirm-required tools write pending actions; `/reject <id>` discards. `/confirm <id>` deletes the action, then runs the
+  capability's confirmed executor (`build_confirmed_executor_registry`) once; only legacy builtins without one
+  (cron/post_message) re-run their tool under a permissive registry.
 
 ### Skills v2
 
@@ -161,7 +163,8 @@ uv run ruff format .
 - If `tools:` is absent, all registered capabilities are allowed and confirm gates are bypassed to preserve legacy behavior.
 - If `tools.enabled_capabilities` is present, only listed dotted capability IDs are available.
 - `confirm_required` defaults to confirmation when policy is configured; keep cron/post_message legacy-safe in permissive mode.
-- `calendar_create_event` self-guards by recording a pending action and never mutating on first call.
+- `calendar_create_event` self-guards: the tool call only records a pending action and never calls the provider;
+  `/confirm` then runs `create_event_confirmed`, which calls `provider.create_event` once.
 
 ### Workspace layout
 
