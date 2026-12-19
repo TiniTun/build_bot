@@ -281,6 +281,9 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://bot.local:8005/device/v1/messa
 # Today's tasks from the configured task provider, without the LLM
 curl -s -H "Authorization: Bearer $TOKEN" http://bot.local:8005/device/v1/today
 
+# The person's own tasks for the next days (days 0-31, default 7); tasks of agents are left out
+curl -s -H "Authorization: Bearer $TOKEN" "http://bot.local:8005/device/v1/agenda?days=7"
+
 # Mark a task done
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://bot.local:8005/device/v1/tasks/<task-id>/complete
 ```

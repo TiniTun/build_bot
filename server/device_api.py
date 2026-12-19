@@ -15,7 +15,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -238,6 +238,17 @@ def create_device_router(context: "SharedContext") -> APIRouter | None:
             ],
             "generated_at": time.time(),
         }
+
+    @router.get("/agenda")
+    async def agenda(days: int = Query(7, ge=0, le=31), device: str = Depends(device_id)) -> dict:
+        provider = get_task_provider(context.config, context.mcp_hub)
+        try:
+            result = await provider.list_agenda(days)
+        except Exception as e:
+            # Log the error type only: task titles and provider text never reach the log.
+            logger.error("Device agenda tasks failed: %s", type(e).__name__)
+            raise DeviceApiError(502, "tasks_unavailable") from None
+        return result.model_dump(mode="json")
 
     @router.post("/tasks/{task_id}/complete", status_code=204)
     async def complete_task(task_id: str, device: str = Depends(device_id)) -> Response:
