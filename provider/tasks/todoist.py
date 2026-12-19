@@ -15,7 +15,9 @@ reach user-visible text.
 """
 
 import os
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -26,6 +28,8 @@ from provider.external_errors import (
     ProviderPermissionError,
 )
 from provider.tasks.base import (
+    Agenda,
+    AgendaTask,
     BulkTaskUpdateRequest,
     Task,
     TaskUpdateRequest,
@@ -73,6 +77,20 @@ def _to_task(data: dict[str, Any], default_minutes: int) -> Task:
         url=data.get("url"),
         estimated_minutes=labelled if labelled is not None else default_minutes,
         duration_assumed=labelled is None,
+    )
+
+
+def _to_agenda_task(data: dict[str, Any]) -> AgendaTask:
+    """Map a Todoist API v1 task object to an ``AgendaTask``."""
+    due = data.get("due") or {}
+    raw_due = due.get("date")
+    return AgendaTask(
+        id=str(data.get("id", "")),
+        title=data.get("content", "") or "",
+        url=data.get("url"),
+        priority=int(data.get("priority", 1) or 1),
+        due=date.fromisoformat(str(raw_due)[:10]) if raw_due else None,
+        recurring=bool(due.get("is_recurring")),
     )
 
 
@@ -128,7 +146,9 @@ class TodoistTaskProvider:
             raise _map_status_error(e) from e
         return response
 
-    async def _list(self, filter: str, limit: int) -> list[Task]:
+    async def _list(
+        self, filter: str, limit: int, *, raw: bool = False
+    ) -> list[Task] | list[dict[str, Any]]:
         """Read up to ``limit`` tasks matching a Todoist filter query."""
         items: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -147,6 +167,8 @@ class TodoistTaskProvider:
             cursor = page.get("next_cursor")
             if not cursor:
                 break
+        if raw:
+            return items[:limit]
         default_minutes = self._provider_cfg.default_duration_minutes
         return [_to_task(item, default_minutes) for item in items[:limit]]
 
@@ -167,6 +189,16 @@ class TodoistTaskProvider:
 
     async def list_overdue(self, limit: int) -> list[Task]:
         return await self._list("overdue", limit)
+
+    async def list_agenda(self, days: int) -> Agenda:
+        limit = 100
+        tasks = await self._list(f"overdue | {days} days", limit, raw=True)
+        tz = ZoneInfo(getattr(self._config, "timezone", None) or "UTC")
+        return Agenda(
+            today=datetime.now(UTC).astimezone(tz).date(),
+            truncated=len(tasks) >= limit,
+            tasks=[_to_agenda_task(item) for item in tasks],
+        )
 
     async def search(self, filter: str, limit: int) -> list[Task]:
         return await self._list(filter, limit)

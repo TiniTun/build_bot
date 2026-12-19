@@ -13,6 +13,7 @@ the confirmed-execution path; the proposal tools never call them directly.
 
 import logging
 import re
+from datetime import date
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
@@ -73,6 +74,29 @@ class Task(BaseModel):
     duration_assumed: bool = False
 
 
+class AgendaTask(BaseModel):
+    """One of the person's own tasks in the agenda for the next days."""
+
+    id: str
+    title: str
+    url: str | None = None
+    status: str | None = None
+    # 1-4, 4 = P1 (most urgent), like ``Task.priority``.
+    priority: int = 1
+    due: date | None = None
+    scheduled: date | None = None
+    recurring: bool = False
+
+
+class Agenda(BaseModel):
+    """The person's own tasks that matter in the next days."""
+
+    today: date
+    # True when the provider hit its row limit: more tasks may exist.
+    truncated: bool
+    tasks: list[AgendaTask]
+
+
 class TaskUpdateRequest(BaseModel):
     """Validated request to update a single task.
 
@@ -114,6 +138,8 @@ class TaskProvider(Protocol):
 
     async def list_overdue(self, limit: int) -> list[Task]: ...
 
+    async def list_agenda(self, days: int) -> Agenda: ...
+
     async def search(self, filter: str, limit: int) -> list[Task]: ...
 
     async def update(self, request: TaskUpdateRequest) -> Task: ...
@@ -154,6 +180,9 @@ class NullTaskProvider:
         raise AuthMissingError("tasks provider is not configured")
 
     async def list_overdue(self, limit: int) -> list[Task]:
+        raise AuthMissingError("tasks provider is not configured")
+
+    async def list_agenda(self, days: int) -> Agenda:
         raise AuthMissingError("tasks provider is not configured")
 
     async def search(self, filter: str, limit: int) -> list[Task]:

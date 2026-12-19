@@ -1,4 +1,6 @@
 from .base import (
+    Agenda,
+    AgendaTask,
     BulkTaskUpdateRequest,
     NullTaskProvider,
     Task,
@@ -8,6 +10,8 @@ from .base import (
 )
 
 __all__ = [
+    "Agenda",
+    "AgendaTask",
     "Task",
     "TaskUpdateRequest",
     "BulkTaskUpdateRequest",

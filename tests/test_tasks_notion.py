@@ -8,7 +8,7 @@ or crafted payloads. No network, no real workspace.
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,6 +85,23 @@ def _provider(hub: _FakeHub, *, default_minutes: int = 30) -> NotionTaskProvider
         data_source_id=DATA_SOURCE_ID, default_duration_minutes=default_minutes,
     )
     return NotionTaskProvider(config, cfg, hub, clock=_clock)
+
+
+AGENDA_URL = "https://app.notion.com/p/40121f6ce43981129943fd9117c4f9c3"
+
+
+def _agenda_row(**overrides) -> dict:
+    row = {
+        "url": AGENDA_URL, "Name": "Invented chore", "Status": "Inbox",
+        "Priority": None, "Recurrence": None, "Executor": "Me",
+        "date:Due:start": None, "date:Scheduled:start": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _agenda_hub(rows: list[dict]) -> _FakeHub:
+    return _query_hub(json.dumps({"results": rows}))
 
 
 def _query_args(hub: _FakeHub) -> dict:
@@ -514,3 +531,98 @@ class NotionToolDescriptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NotionAgendaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_agenda_query_allows_only_own_executor(self) -> None:
+        hub = _agenda_hub([])
+        await _provider(hub).list_agenda(7)
+        data = _query_args(hub)
+        self.assertIn('"Executor" IS NULL OR "Executor" IN (?, ?)', data["query"])
+        self.assertIn("", data["params"])
+        self.assertIn("Me", data["params"])
+        for forbidden in ("Claude Code", "build_bot", "Claude"):
+            self.assertNotIn(forbidden, data["query"])
+            self.assertNotIn(forbidden, data["params"])
+        self.assertEqual(data["params"][-1], 100)
+
+    async def test_agenda_window_keeps_doing_due_and_scheduled(self) -> None:
+        rows = [
+            _agenda_row(Name="doing", Status="Doing"),
+            _agenda_row(Name="sched today", **{"date:Scheduled:start": "2026-11-16"}),
+            _agenda_row(Name="overdue", **{"date:Due:start": "2026-11-10"}),
+            _agenda_row(Name="edge", **{"date:Due:start": "2026-11-23"}),
+            _agenda_row(Name="sched later", **{"date:Scheduled:start": "2026-11-17"}),
+            _agenda_row(Name="due later", **{"date:Due:start": "2026-11-24"}),
+        ]
+        agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
+        self.assertEqual(agenda.today, date(2026, 11, 16))
+        self.assertEqual(
+            [t.title for t in agenda.tasks], ["doing", "sched today", "overdue", "edge"]
+        )
+
+    async def test_agenda_datetime_due_is_local_day(self) -> None:
+        rows = [
+            _agenda_row(**{"date:Due:start": "2026-11-16T22:00:00.000Z"}),
+            _agenda_row(**{"date:Due:start": "2026-11-16T22:00:00"}),
+        ]
+        agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
+        self.assertEqual(
+            [t.due for t in agenda.tasks], [date(2026, 11, 17), date(2026, 11, 16)]
+        )
+
+    async def test_agenda_maps_fields(self) -> None:
+        rows = [
+            _agenda_row(Priority="P1", Recurrence="FREQ=WEEKLY", Status="Doing",
+                        **{"date:Scheduled:start": "2026-11-15"}),
+            _agenda_row(Recurrence=""),
+            _agenda_row(Status=None, Priority="P3"),
+        ]
+        rows[1]["Status"] = "Doing"
+        rows[2]["Status"] = "Doing"
+        agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
+        first, second, third = agenda.tasks
+        self.assertEqual(first.id, "40121f6ce43981129943fd9117c4f9c3")
+        self.assertEqual(first.url, AGENDA_URL)
+        self.assertEqual(first.priority, 4)
+        self.assertEqual(first.status, "Doing")
+        self.assertEqual(first.scheduled, date(2026, 11, 15))
+        self.assertTrue(first.recurring)
+        self.assertEqual(second.priority, 1)
+        self.assertFalse(second.recurring)
+        self.assertEqual(third.priority, 2)
+
+    async def test_agenda_none_recurrence_is_not_recurring(self) -> None:
+        agenda = await _provider(_agenda_hub([_agenda_row(Status="Doing")])).list_agenda(7)
+        self.assertFalse(agenda.tasks[0].recurring)
+
+    async def test_agenda_truncated_when_limit_reached(self) -> None:
+        full = [_agenda_row(Status="Doing") for _ in range(100)]
+        self.assertTrue((await _provider(_agenda_hub(full)).list_agenda(7)).truncated)
+        short = full[:99]
+        self.assertFalse((await _provider(_agenda_hub(short)).list_agenda(7)).truncated)
+
+    async def test_agenda_truncated_counts_rows_before_python_filter(self) -> None:
+        rows = [_agenda_row(**{"date:Scheduled:start": "2026-11-17"}) for _ in range(100)]
+        agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
+        self.assertEqual(agenda.tasks, [])
+        self.assertTrue(agenda.truncated)
+
+    async def test_agenda_missing_column_is_invalid_response(self) -> None:
+        for column in ("Executor", "Recurrence"):
+            row = _agenda_row(Status="Doing")
+            del row[column]
+            with self.assertRaises(ProviderInvalidResponseError):
+                await _provider(_agenda_hub([row])).list_agenda(7)
+
+    async def test_agenda_bad_date_error_does_not_leak_value(self) -> None:
+        row = _agenda_row(Status="Doing", **{"date:Due:start": "secret-title-ish"})
+        with self.assertRaises(ProviderInvalidResponseError) as ctx:
+            await _provider(_agenda_hub([row])).list_agenda(7)
+        self.assertNotIn("secret-title-ish", str(ctx.exception))
+
+    async def test_agenda_foreign_executor_row_is_dropped(self) -> None:
+        rows = [_agenda_row(Status="Doing", Executor="Claude Code"),
+                _agenda_row(Status="Doing", Executor="")]
+        agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
+        self.assertEqual(len(agenda.tasks), 1)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,6 +121,8 @@ class NullProviderTests(unittest.IsolatedAsyncioTestCase):
             await provider.list_today(10)
         with self.assertRaises(AuthMissingError):
             await provider.quick_add("x")
+        with self.assertRaises(AuthMissingError):
+            await provider.list_agenda(7)
 
     async def test_get_task_provider_disabled_returns_null(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,6 +184,33 @@ class TodoistProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tasks[0].labels, ["work"])
         self.assertFalse(tasks[0].is_completed)
         self.assertTrue(tasks[1].is_completed)
+
+    async def test_list_agenda_uses_overdue_or_days_filter(self) -> None:
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["params"] = dict(request.url.params)
+            return httpx.Response(
+                200,
+                json={"results": [
+                    {"id": "a", "content": "Invented", "priority": 4,
+                     "due": {"string": "every week", "date": "2026-06-25",
+                             "is_recurring": True}},
+                    {"id": "b", "content": "Other", "priority": 1},
+                ], "next_cursor": None},
+            )
+
+        agenda = await _todoist(handler).list_agenda(7)
+        self.assertEqual(seen["params"], {"query": "overdue | 7 days", "limit": "100"})
+        first, second = agenda.tasks
+        self.assertTrue(first.recurring)
+        self.assertEqual(first.due, date(2026, 6, 25))
+        self.assertEqual(first.priority, 4)
+        self.assertIsNone(first.scheduled)
+        self.assertIsNone(first.status)
+        self.assertFalse(second.recurring)
+        self.assertIsNone(second.due)
+        self.assertFalse(agenda.truncated)
 
     async def test_list_follows_cursor_until_limit(self) -> None:
         cursors = []

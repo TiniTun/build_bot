@@ -29,6 +29,8 @@ from provider.external_errors import (
     ProviderInvalidResponseError,
 )
 from provider.tasks.base import (
+    Agenda,
+    AgendaTask,
     BulkTaskUpdateRequest,
     Task,
     TaskUpdateRequest,
@@ -67,6 +69,23 @@ _COLUMNS = (
     "Area",
 )
 _SELECT = ", ".join(f'"{c}"' if c != "url" else c for c in _COLUMNS)
+_AGENDA_COLUMNS = (
+    "url",
+    "Name",
+    "Status",
+    "Priority",
+    "Recurrence",
+    "Executor",
+    "date:Due:start",
+    "date:Scheduled:start",
+)
+_AGENDA_SELECT = ", ".join(f'"{c}"' if c != "url" else c for c in _AGENDA_COLUMNS)
+_AGENDA_ORDER = (
+    'ORDER BY "date:Due:start" IS NULL, "date:Due:start", '
+    '"Priority" IS NULL, "Priority"'
+)
+# The agenda is a person's list: only tasks nobody else (an agent) executes.
+_EXECUTOR_ALLOWED = ("Me", "")
 _ORDER = 'ORDER BY "Priority" IS NULL, "Priority"'
 _MAX_LIMIT = 100
 
@@ -147,11 +166,19 @@ class NotionTaskProvider:
         tz = ZoneInfo(self._config.timezone or "UTC")
         return self._clock().astimezone(tz).date()
 
-    async def _query(self, where: str, params: list[Any], limit: int) -> list[Task]:
+    async def _rows(
+        self,
+        select: str,
+        where: str,
+        params: list[Any],
+        limit: int,
+        order: str = _ORDER,
+    ) -> list[Any]:
+        """Run one query through the hub and return the parsed result rows."""
         bounded = max(1, min(int(limit), _MAX_LIMIT))
         query = (
-            f'SELECT {_SELECT} FROM "{self._collection}" WHERE {where} '
-            f"{_ORDER} LIMIT ?"
+            f'SELECT {select} FROM "{self._collection}" WHERE {where} '
+            f"{order} LIMIT ?"
         )
         result = await self._hub.call_tool(
             self._server,
@@ -175,7 +202,11 @@ class NotionTaskProvider:
             raise ProviderInvalidResponseError(
                 f"notion {QUERY_TOOL} payload has no results list"
             )
-        return [self._to_task(row) for row in payload["results"][:bounded]]
+        return payload["results"][:bounded]
+
+    async def _query(self, where: str, params: list[Any], limit: int) -> list[Task]:
+        rows = await self._rows(_SELECT, where, params, limit)
+        return [self._to_task(row) for row in rows]
 
     def _to_task(self, row: Any) -> Task:
         if not isinstance(row, dict):
@@ -229,6 +260,39 @@ class NotionTaskProvider:
         )
         params = [STATUS_DOING, STATUS_DONE, STATUS_DROPPED, tomorrow, tomorrow]
         return await self._query(where, params, limit)
+
+    async def list_agenda(self, days: int) -> Agenda:
+        tz = ZoneInfo(self._config.timezone or "UTC")
+        today = self._today()
+        # SQL bounds are a day wider than needed on each side: Notion compares
+        # UTC strings, the person's days are local. Python then cuts exactly.
+        scheduled_bound = (today + timedelta(days=2)).isoformat()
+        due_bound = (today + timedelta(days=days + 2)).isoformat()
+        where = (
+            '("Executor" IS NULL OR "Executor" IN (?, ?)) AND '
+            '("Status" = ? OR ("Status" NOT IN (?, ?) AND '
+            '("date:Scheduled:start" < ? OR "date:Due:start" < ?)))'
+        )
+        params = [
+            *_EXECUTOR_ALLOWED, STATUS_DOING, STATUS_DONE, STATUS_DROPPED,
+            scheduled_bound, due_bound,
+        ]
+        rows = await self._rows(
+            _AGENDA_SELECT, where, params, _MAX_LIMIT, order=_AGENDA_ORDER
+        )
+        horizon = today + timedelta(days=days)
+        tasks: list[AgendaTask] = []
+        for row in rows:
+            task = _to_agenda_task(row, tz)
+            if task is None:
+                continue
+            if (
+                task.status == STATUS_DOING
+                or (task.scheduled is not None and task.scheduled <= today)
+                or (task.due is not None and task.due <= horizon)
+            ):
+                tasks.append(task)
+        return Agenda(today=today, truncated=len(rows) >= _MAX_LIMIT, tasks=tasks)
 
     async def list_overdue(self, limit: int) -> list[Task]:
         where = '"Status" NOT IN (?, ?) AND "date:Due:start" < ?'
@@ -319,6 +383,54 @@ class NotionTaskProvider:
 
     async def bulk_update(self, request: BulkTaskUpdateRequest) -> int:
         return await apply_bulk_update(self, request)
+
+
+def _local_day(value: str | None, tz: ZoneInfo) -> date | None:
+    """The person's local day of a Notion date or datetime string."""
+    if value is None:
+        return None
+    try:
+        if _ISO_DATE.match(value):
+            return date.fromisoformat(value)
+        if _ISO_DATETIME.match(value):
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is not None:
+                moment = moment.astimezone(tz)
+            return moment.date()
+    except ValueError:
+        pass
+    raise ProviderInvalidResponseError("notion task date is not an ISO date")
+
+
+def _to_agenda_task(row: Any, tz: ZoneInfo) -> AgendaTask | None:
+    """Map a result row to an ``AgendaTask``; None for a foreign executor."""
+    if not isinstance(row, dict):
+        raise ProviderInvalidResponseError("notion task row is not an object")
+    url = _opt(row, "url", (str,))
+    page_id = _page_id_from_url(url) if url else None
+    if page_id is None:
+        raise ProviderInvalidResponseError("notion task row has no page id in its url")
+    name = _opt(row, "Name", (str,)) or ""
+    status = _opt(row, "Status", (str,))
+    priority_label = _opt(row, "Priority", (str,))
+    if priority_label is not None and priority_label not in _LABEL_TO_PRIORITY:
+        raise ProviderInvalidResponseError("notion task has an unknown Priority value")
+    recurrence = _opt(row, "Recurrence", (str,))
+    executor = _opt(row, "Executor", (str,))
+    due = _local_day(_opt(row, "date:Due:start", (str,)), tz)
+    scheduled = _local_day(_opt(row, "date:Scheduled:start", (str,)), tz)
+    if executor is not None and executor not in _EXECUTOR_ALLOWED:
+        return None
+    return AgendaTask(
+        id=page_id,
+        title=name,
+        url=url,
+        status=status,
+        priority=_LABEL_TO_PRIORITY.get(priority_label, 1),
+        due=due,
+        scheduled=scheduled,
+        recurring=bool(recurrence),
+    )
 
 
 def _due_properties(due_string: str) -> dict[str, Any]:
