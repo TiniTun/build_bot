@@ -2,8 +2,9 @@
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from channel.base import Channel
 from core.agent import Agent
 
 from .worker import Worker
@@ -12,6 +13,15 @@ from utils.config import SourceSessionConfig
 
 if TYPE_CHECKING:
     from core.context import SharedContext
+
+# Pause before a failed channel is started again. It doubles up to the cap, so a
+# long outage neither floods the log nor delays recovery by more than the cap.
+RETRY_INITIAL_SECONDS = 5.0
+RETRY_MAX_SECONDS = 300.0
+
+# Indirection so tests can replace the clock without touching asyncio itself.
+_sleep = asyncio.sleep
+_monotonic = time.monotonic
 
 
 class ChannelWorker(Worker):
@@ -23,19 +33,45 @@ class ChannelWorker(Worker):
         self.channel_map = {channel.platform_name: channel for channel in self.channels}
 
     async def run(self) -> None:
-        """Start all channels and process incoming messages."""
+        """Keep every channel running until the worker is cancelled.
+
+        Channels are independent: one that fails is restarted on its own, so a
+        Telegram outage does not interrupt the device channel.
+        """
         self.logger.info(f"ChannelWorker started with {len(self.channels)} channel(es)")
 
-        channel_tasks = [
-            channel.run(self._create_callback(channel.platform_name))
-            for channel in self.channels
-        ]
+        async with asyncio.TaskGroup() as group:
+            for channel in self.channels:
+                group.create_task(self._keep_running(channel))
 
+    async def _keep_running(self, channel: Channel[Any]) -> None:
+        """Run one channel, restarting it with a growing pause when it ends."""
+        delay = RETRY_INITIAL_SECONDS
+        while True:
+            started_at = _monotonic()
+            try:
+                await channel.run(self._create_callback(channel.platform_name))
+                outcome = "stopped unexpectedly"
+            except Exception as e:
+                outcome = f"failed: {type(e).__name__}: {e}"
+            finally:
+                # Also on cancellation, so shutdown releases the channel.
+                await self._stop_channel(channel)
+
+            if _monotonic() - started_at >= RETRY_MAX_SECONDS:
+                delay = RETRY_INITIAL_SECONDS  # It had been working; a new outage
+            self.logger.error(
+                f"Channel {channel.platform_name} {outcome}; retrying in {delay:.0f}s"
+            )
+            await _sleep(delay)
+            delay = min(delay * 2, RETRY_MAX_SECONDS)
+
+    async def _stop_channel(self, channel: Channel[Any]) -> None:
+        """Stop a channel without letting a cleanup error end the worker."""
         try:
-            await asyncio.gather(*channel_tasks)
-        except asyncio.CancelledError:
-            await asyncio.gather(*[channel.stop() for channel in self.channels])
-            raise
+            await channel.stop()
+        except Exception as e:
+            self.logger.error(f"Error stopping channel {channel.platform_name}: {e}")
 
     def _create_callback(self, platform: str):
         """Create callback for a specific platform."""

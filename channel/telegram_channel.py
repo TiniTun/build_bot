@@ -7,7 +7,7 @@ from collections.abc import Callable, Awaitable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
+from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -410,39 +410,41 @@ class TelegramChannel(Channel[TelegramEventSource]):
         self.application.add_handler(CallbackQueryHandler(handle_callback))
         self.application.add_error_handler(handle_error)
 
-        # Start the bot. A failure here (e.g. DNS not up yet at boot) must not
-        # leave self.application set, or every restart by the server monitor
-        # fails with "already running" instead of retrying the start.
+        # However this ends (DNS not up yet at boot, a crash, cancellation), it
+        # must not leave self.application set, or every restart fails with
+        # "already running" instead of retrying the start.
         try:
             await self.application.initialize()
             await self.application.start()
             if self.application.updater:
                 await self.application.updater.start_polling()
-        except Exception:
-            await self._discard_application()
-            raise
 
-        logger.info("TelegramChannel started")
+            logger.info("TelegramChannel started")
 
-        # Create the running task that monitors for stop
-        async def run_until_stopped():
-            """Run until stop() is called or updater stops unexpectedly."""
-            while self.application and self.application.updater:
-                if self._stop_event and self._stop_event.is_set():
-                    return  # Graceful stop
-                if not self.application.updater.running:
-                    raise RuntimeError("Telegram updater stopped unexpectedly")
-                await asyncio.sleep(1)
-
-        self._running_task = asyncio.create_task(run_until_stopped())
-        try:
+            self._running_task = asyncio.create_task(
+                self._run_until_stopped(self.application, self._stop_event)
+            )
             await self._running_task
-        except Exception:
+        except InvalidToken:
+            await self._discard_application()
+            # The library puts the token itself into this error's message.
+            raise RuntimeError("Telegram rejected the bot token") from None
+        except BaseException:
             await self._discard_application()
             raise
+
+    @staticmethod
+    async def _run_until_stopped(
+        application: Application, stop_event: asyncio.Event
+    ) -> None:
+        """Run until stop() is called; raise if the updater stops on its own."""
+        while application.updater and not stop_event.is_set():
+            if not application.updater.running:
+                raise RuntimeError("Telegram updater stopped unexpectedly")
+            await asyncio.sleep(1)
 
     async def _discard_application(self) -> None:
-        """Best-effort teardown of an application that failed to start or run.
+        """Tear down the application, whatever stage of its life it reached.
 
         Only undoes the steps that actually happened: python-telegram-bot raises
         on stop() of an application that is not running. Cleanup errors are
@@ -454,16 +456,21 @@ class TelegramChannel(Channel[TelegramEventSource]):
         self._stop_event = None
         if application is None:
             return
-        try:
-            if application.updater and application.updater.running:
-                await application.updater.stop()
-            if application.running:
-                await application.stop()
-            await application.shutdown()
-        except Exception:
-            logger.warning(
-                "Cleanup after failed Telegram start raised", exc_info=True
-            )
+
+        steps: list[Callable[[], Awaitable[None]]] = []
+        if application.updater and application.updater.running:
+            steps.append(application.updater.stop)
+        if application.running:
+            steps.append(application.stop)
+        # Application.shutdown() does nothing when initialize() failed half-way,
+        # so the bot's HTTP clients have to be closed separately. Both calls are
+        # no-ops when there is nothing left to close.
+        steps += [application.shutdown, application.bot.shutdown]
+        for step in steps:
+            try:
+                await step()
+            except Exception:
+                logger.warning("Telegram cleanup step failed", exc_info=True)
 
     @staticmethod
     def _build_confirmation_keyboard(
@@ -533,24 +540,19 @@ class TelegramChannel(Channel[TelegramEventSource]):
             return
 
         # Signal the running task to stop
+        running_task = self._running_task
         if self._stop_event:
             self._stop_event.set()
 
-        if self.application.updater and self.application.updater.running:
-            await self.application.updater.stop()
-        await self.application.stop()
-        await self.application.shutdown()
+        await self._discard_application()
 
         # Wait for running task to complete
-        if self._running_task and not self._running_task.done():
+        if running_task and not running_task.done():
             try:
-                await asyncio.wait_for(self._running_task, timeout=2.0)
+                await asyncio.wait_for(running_task, timeout=2.0)
             except asyncio.TimeoutError:
                 logger.warning("Running task did not complete in time")
             except Exception:
                 pass  # Task may have already failed
 
-        self.application = None
-        self._running_task = None
-        self._stop_event = None
         logger.info("TelegramChannel stopped")

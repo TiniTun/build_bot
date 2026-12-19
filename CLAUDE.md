@@ -89,7 +89,7 @@ uv run ruff format .
 - `AgentWorker` — subscribes to `InboundEvent` and `DispatchEvent`; resolves the session's agent, checks slash commands first, then calls `session.chat()`.
 - `CronWorker` — scans loaded cron definitions every minute, creates cron sessions, publishes `DispatchEvent`, and deletes one-off jobs after dispatch.
 - `DeliveryWorker` — delivers `OutboundEvent`s to platform channels, chunks messages by platform limit, retries with backoff, and acks empty non-error messages.
-- `ChannelWorker` / Telegram channel — bridge platform messages into typed events.
+- `ChannelWorker` / Telegram channel — bridge platform messages into typed events. Each channel is restarted on its own after a failure, with a pause growing from 5 s to 5 min.
 - `WebSocketWorker` / `server/app.py` — FastAPI WebSocket endpoint at `/ws`.
 
 **`provider/`** — thin adapters

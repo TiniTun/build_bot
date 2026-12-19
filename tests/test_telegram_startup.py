@@ -5,7 +5,8 @@ import unittest
 from unittest import mock
 
 import httpx
-from telegram.error import NetworkError
+from telegram.error import InvalidToken, NetworkError
+from telegram.request import HTTPXRequest
 
 from channel import telegram_channel
 from channel.telegram_channel import TelegramChannel
@@ -39,6 +40,7 @@ class FakeApplication:
         self.running = False
         self.initialized = False
         self.calls: list[str] = []
+        self.bot = mock.AsyncMock()
 
     def add_handler(self, handler) -> None:
         pass
@@ -63,6 +65,8 @@ class FakeApplication:
         self.running = False
 
     async def shutdown(self) -> None:
+        # The real Application returns early here when initialize() failed, so
+        # the bot's HTTP clients are covered by RealApplicationCleanupTest.
         self.calls.append("shutdown")
         self.initialized = False
 
@@ -118,6 +122,77 @@ class TelegramStartupFailureTest(unittest.IsolatedAsyncioTestCase):
         await self._assert_second_run_starts(failing, NetworkError)
         self.assertEqual(failing.calls, ["initialize", "start", "stop", "shutdown"])
         self.assertFalse(failing.running)
+
+    async def test_second_run_on_a_running_channel_fails(self) -> None:
+        app = FakeApplication()
+        channel = TelegramChannel(TelegramConfig(bot_token="test-token"))
+        with mock.patch.object(telegram_channel.Application, "builder", lambda: FakeBuilder([app])):
+            task = asyncio.create_task(channel.run(on_message))
+            while not app.updater.running:
+                await asyncio.sleep(0.001)
+
+            with self.assertRaisesRegex(RuntimeError, "already running"):
+                await channel.run(on_message)
+
+            # The refused call must not disturb the running one.
+            self.assertIs(channel.application, app)
+            self.assertTrue(app.updater.running)
+            await channel.stop()
+            await asyncio.wait_for(task, timeout=3)
+
+
+class RealApplicationCleanupTest(unittest.IsolatedAsyncioTestCase):
+    """The real python-telegram-bot Application with only the network faked."""
+
+    def setUp(self) -> None:
+        self.clients: list[httpx.AsyncClient] = []
+        original = HTTPXRequest._build_client
+
+        def build_client(request):
+            client = original(request)
+            self.clients.append(client)
+            return client
+
+        patcher = mock.patch.object(HTTPXRequest, "_build_client", build_client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.channel = TelegramChannel(TelegramConfig(bot_token="123:secret"))
+
+    def assert_cleaned_up(self) -> None:
+        self.assertIsNone(self.channel.application)
+        self.assertTrue(self.clients)
+        self.assertTrue(all(client.is_closed for client in self.clients))
+
+    async def test_failed_initialize_closes_http_clients(self) -> None:
+        error = httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+        with mock.patch.object(HTTPXRequest, "do_request", side_effect=error):
+            for _ in range(2):
+                with self.assertRaises((NetworkError, httpx.ConnectError)):
+                    await self.channel.run(on_message)
+                self.assert_cleaned_up()
+
+    async def test_cancelled_start_closes_http_clients(self) -> None:
+        waiting = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            waiting.set()
+            await asyncio.Future()
+
+        with mock.patch.object(HTTPXRequest, "do_request", hang):
+            task = asyncio.create_task(self.channel.run(on_message))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assert_cleaned_up()
+        await self.channel.stop()
+
+    async def test_rejected_token_is_not_in_the_error(self) -> None:
+        with mock.patch.object(HTTPXRequest, "do_request", side_effect=InvalidToken("nope")):
+            with self.assertRaises(RuntimeError) as caught:
+                await self.channel.run(on_message)
+        self.assertNotIn("secret", str(caught.exception))
+        self.assert_cleaned_up()
 
 
 if __name__ == "__main__":
