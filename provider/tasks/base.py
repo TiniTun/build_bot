@@ -13,12 +13,13 @@ the confirmed-execution path; the proposal tools never call them directly.
 
 import logging
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
-from provider.external_errors import AuthMissingError
+from provider.external_errors import AuthMissingError, ProviderInvalidResponseError
 
 if TYPE_CHECKING:
     from provider.mcp.hub import McpHub
@@ -30,6 +31,32 @@ logger = logging.getLogger(__name__)
 # project name, not half an hour. Minutes must be positive; `0m` is a typo, not
 # a zero-length task.
 _DURATION_LABEL = re.compile(r"^(?P<value>\d+(?:\.\d+)?)(?P<unit>m|h)$", re.IGNORECASE)
+
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+
+
+def local_day(value: str | None, tz: ZoneInfo) -> date | None:
+    """The person's local day of an ISO date or datetime string.
+
+    A date is taken as is; a datetime with an offset is converted to ``tz``; a
+    naive datetime keeps its date. An unparseable value raises
+    ``ProviderInvalidResponseError`` without quoting the value.
+    """
+    if value is None:
+        return None
+    try:
+        if _ISO_DATE.match(value):
+            return date.fromisoformat(value)
+        if _ISO_DATETIME.match(value):
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is not None:
+                moment = moment.astimezone(tz)
+            return moment.date()
+    except ValueError:
+        pass
+    raise ProviderInvalidResponseError("task date is not an ISO date")
 
 
 def parse_duration_label(labels: list[str]) -> int | None:

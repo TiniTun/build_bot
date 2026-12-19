@@ -4,7 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +13,7 @@ import httpx
 from core.pending_actions import PendingActionStore
 from provider.external_errors import (
     AuthMissingError,
+    ProviderInvalidResponseError,
     ProviderNotFoundError,
     ProviderPermissionError,
 )
@@ -211,6 +212,37 @@ class TodoistProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second.recurring)
         self.assertIsNone(second.due)
         self.assertFalse(agenda.truncated)
+        self.assertEqual(agenda.today, datetime.now(timezone.utc).date())
+
+    async def test_list_agenda_due_datetime_is_local_day(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"results": [
+                {"id": "a", "content": "A",
+                 "due": {"date": "2026-11-16T22:00:00Z"}},
+                {"id": "b", "content": "B",
+                 "due": {"date": "2026-11-16T22:00:00"}},
+                {"id": "c", "content": "C", "due": {"date": "2026-11-16"}},
+            ], "next_cursor": None})
+
+        provider = _todoist(handler)
+        provider._config = SimpleNamespace(timezone="Australia/Brisbane")
+        agenda = await provider.list_agenda(7)
+        self.assertEqual(
+            [t.due for t in agenda.tasks],
+            [date(2026, 11, 17), date(2026, 11, 16), date(2026, 11, 16)],
+        )
+
+    async def test_list_agenda_bad_values_raise_constant_error(self) -> None:
+        for task in (
+            {"id": "a", "content": "A", "due": {"date": "leaky-due"}},
+            {"id": "a", "content": "A", "priority": "leaky-prio"},
+        ):
+            def handler(request: httpx.Request, task=task) -> httpx.Response:
+                return httpx.Response(200, json={"results": [task], "next_cursor": None})
+
+            with self.assertRaises(ProviderInvalidResponseError) as ctx:
+                await _todoist(handler).list_agenda(7)
+            self.assertNotIn("leaky", str(ctx.exception))
 
     async def test_list_follows_cursor_until_limit(self) -> None:
         cursors = []

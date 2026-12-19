@@ -15,7 +15,7 @@ reach user-visible text.
 """
 
 import os
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -24,6 +24,7 @@ import httpx
 from provider.external_errors import (
     AuthMissingError,
     ProviderInvalidRequestError,
+    ProviderInvalidResponseError,
     ProviderNotFoundError,
     ProviderPermissionError,
 )
@@ -34,6 +35,7 @@ from provider.tasks.base import (
     Task,
     TaskUpdateRequest,
     apply_bulk_update,
+    local_day,
     parse_duration_label,
 )
 
@@ -80,16 +82,22 @@ def _to_task(data: dict[str, Any], default_minutes: int) -> Task:
     )
 
 
-def _to_agenda_task(data: dict[str, Any]) -> AgendaTask:
+def _to_agenda_task(data: dict[str, Any], tz: ZoneInfo) -> AgendaTask:
     """Map a Todoist API v1 task object to an ``AgendaTask``."""
     due = data.get("due") or {}
+    try:
+        priority = int(data.get("priority", 1) or 1)
+    except (TypeError, ValueError):
+        raise ProviderInvalidResponseError("todoist task has a bad priority") from None
     raw_due = due.get("date")
+    if raw_due is not None and not isinstance(raw_due, str):
+        raise ProviderInvalidResponseError("todoist task has a bad due date")
     return AgendaTask(
         id=str(data.get("id", "")),
         title=data.get("content", "") or "",
         url=data.get("url"),
-        priority=int(data.get("priority", 1) or 1),
-        due=date.fromisoformat(str(raw_due)[:10]) if raw_due else None,
+        priority=priority,
+        due=local_day(raw_due or None, tz),
         recurring=bool(due.get("is_recurring")),
     )
 
@@ -197,7 +205,7 @@ class TodoistTaskProvider:
         return Agenda(
             today=datetime.now(UTC).astimezone(tz).date(),
             truncated=len(tasks) >= limit,
-            tasks=[_to_agenda_task(item) for item in tasks],
+            tasks=[_to_agenda_task(item, tz) for item in tasks],
         )
 
     async def search(self, filter: str, limit: int) -> list[Task]:

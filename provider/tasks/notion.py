@@ -35,6 +35,7 @@ from provider.tasks.base import (
     Task,
     TaskUpdateRequest,
     apply_bulk_update,
+    local_day,
 )
 
 if TYPE_CHECKING:
@@ -385,23 +386,6 @@ class NotionTaskProvider:
         return await apply_bulk_update(self, request)
 
 
-def _local_day(value: str | None, tz: ZoneInfo) -> date | None:
-    """The person's local day of a Notion date or datetime string."""
-    if value is None:
-        return None
-    try:
-        if _ISO_DATE.match(value):
-            return date.fromisoformat(value)
-        if _ISO_DATETIME.match(value):
-            moment = datetime.fromisoformat(value)
-            if moment.tzinfo is not None:
-                moment = moment.astimezone(tz)
-            return moment.date()
-    except ValueError:
-        pass
-    raise ProviderInvalidResponseError("notion task date is not an ISO date")
-
-
 def _to_agenda_task(row: Any, tz: ZoneInfo) -> AgendaTask | None:
     """Map a result row to an ``AgendaTask``; None for a foreign executor."""
     if not isinstance(row, dict):
@@ -417,8 +401,8 @@ def _to_agenda_task(row: Any, tz: ZoneInfo) -> AgendaTask | None:
         raise ProviderInvalidResponseError("notion task has an unknown Priority value")
     recurrence = _opt(row, "Recurrence", (str,))
     executor = _opt(row, "Executor", (str,))
-    due = _local_day(_opt(row, "date:Due:start", (str,)), tz)
-    scheduled = _local_day(_opt(row, "date:Scheduled:start", (str,)), tz)
+    due = local_day(_opt(row, "date:Due:start", (str,)), tz)
+    scheduled = local_day(_opt(row, "date:Scheduled:start", (str,)), tz)
     if executor is not None and executor not in _EXECUTOR_ALLOWED:
         return None
     return AgendaTask(

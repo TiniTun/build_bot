@@ -529,10 +529,6 @@ class NotionToolDescriptionTests(unittest.TestCase):
         self.assertIn("Todoist filter query", todoist["tasks_search"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NotionAgendaTests(unittest.IsolatedAsyncioTestCase):
     async def test_agenda_query_allows_only_own_executor(self) -> None:
         hub = _agenda_hub([])
@@ -626,3 +622,7 @@ class NotionAgendaTests(unittest.IsolatedAsyncioTestCase):
                 _agenda_row(Status="Doing", Executor="")]
         agenda = await _provider(_agenda_hub(rows)).list_agenda(7)
         self.assertEqual(len(agenda.tasks), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
