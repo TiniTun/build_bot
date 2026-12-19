@@ -33,6 +33,8 @@ def setup_logging(config: Config, console_output: bool = False) -> None:
 
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)                                                     
+    # At DEBUG the MCP SDK writes whole messages (task titles, calendar events)
+    logging.getLogger("mcp.client.streamable_http").setLevel(logging.INFO)
     logging.getLogger("litellm").setLevel(logging.ERROR)
     logging.getLogger("LiteLLM").setLevel(logging.ERROR)
     litellm.set_verbose = False

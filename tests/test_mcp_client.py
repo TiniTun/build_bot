@@ -592,6 +592,19 @@ class SecretScrubLoggingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(STORED_ACCESS, output)
         self.assertIn("***", output)
 
+    async def test_sdk_message_bodies_do_not_reach_the_log_file(self) -> None:
+        sdk = logging.getLogger("mcp.client.streamable_http")
+        self.addCleanup(sdk.setLevel, sdk.level)
+        sdk.setLevel(logging.NOTSET)
+        log_file = self._setup_logging_to_file()
+        sdk.debug("SSE message: %s", "private task title")
+        sdk.info("SSE stream disconnected, reconnecting...")
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        output = log_file.read_text(encoding="utf-8")
+        self.assertNotIn("private task title", output)
+        self.assertIn("SSE stream disconnected", output)
+
     async def test_handler_scrubs_a_logger_without_its_own_filter(self) -> None:
         self._make_client_with_secret()
         output = self._log_secret_with_traceback("some.unlisted.library")
