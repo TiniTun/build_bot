@@ -13,6 +13,14 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound=EventSource)
 
+
+class PermanentDeliveryError(Exception):
+    """This message can never be delivered, so retrying it is pointless.
+
+    ``Channel.reply`` raises it; any other exception means "try again later".
+    """
+
+
 class Channel(ABC, Generic[T]):
     """Abstract base for messaging platforms with EventSource-based context."""
 

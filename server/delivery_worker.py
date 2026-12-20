@@ -3,9 +3,13 @@
 import asyncio
 import logging
 import random
+import time
+from collections import deque
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
+from channel.base import PermanentDeliveryError
 from core.events import EventSource, OutboundEvent
 from core.history import HistorySession
 from .worker import SubscriberWorker
@@ -41,8 +45,17 @@ def find_channel(context: "SharedContext", platform: str) -> "Channel[Any] | Non
 
 
 # Retry configuration
-BACKOFF_MS = [5000, 25000, 120000, 600000]  # 5s, 25s, 2min, 10min
-MAX_RETRIES = 5
+BACKOFF_MS = [5000, 25000, 120000, 300000]  # 5s, 25s, 2min, then every 5min
+
+# A message is retried until it is this old. An answer that is a week late is of
+# no use, and the limit keeps the queue on disk from growing for ever.
+MAX_MESSAGE_AGE_SECONDS = 7 * 24 * 3600
+
+# Messages waiting for one chat; beyond that the oldest waiting one is dropped.
+MAX_QUEUED_PER_CHAT = 200
+
+# Indirection so tests can replace the pause without touching asyncio itself.
+_sleep = asyncio.sleep
 
 
 def compute_backoff_ms(retry_count: int) -> int:
@@ -104,37 +117,135 @@ def chunk_message(content: str, limit: int) -> list[str]:
     return chunks
 
 
+@dataclass
+class QueuedMessage:
+    """An outbound event with everything needed to send it."""
+
+    event: OutboundEvent
+    source: EventSource
+    channel: "Channel[Any]"
+    chunks: list[str]
+
+
 class DeliveryWorker(SubscriberWorker):
-    """Worker that delivers outbound messages to platforms."""
+    """Worker that delivers outbound messages to platforms.
+
+    Each chat has its own queue and sender task, so a chat that cannot be reached
+    delays nothing else. The files of the event bus are the durable copy: an
+    event is acked only when it was sent or given up on.
+    """
 
     def __init__(self, context: "SharedContext"):
         super().__init__(context)
+        self._queues: dict[str, deque[QueuedMessage]] = {}
+        self._senders: dict[str, asyncio.Task[None]] = {}
+        # Events in the queues: a restarted bus recovers them from disk again.
+        self._held: set[tuple[float, str]] = set()
         self.context.eventbus.subscribe(OutboundEvent, self.handle_event)
         self.logger.info("DeliveryWorker subscribed to OUTBOUND events")
 
-    async def _deliver_with_retry(
-        self, chunks: list[str], source: "EventSource", channel: "Channel[Any]"
-    ) -> bool:
-        """Deliver all chunks with retry logic. Returns True on success."""
-        for attempt in range(1, MAX_RETRIES + 1):
+    async def run(self) -> None:
+        """Wait for cancellation, then stop the senders. Unsent events stay on disk."""
+        try:
+            await super().run()
+        finally:
+            senders = list(self._senders.values())
+            for sender in senders:
+                sender.cancel()
+            await asyncio.gather(*senders, return_exceptions=True)
+            self._senders.clear()
+            self._queues.clear()
+            self._held.clear()
+
+    def _enqueue(self, message: QueuedMessage) -> None:
+        """Queue a message for its chat and make sure the chat has a sender."""
+        key = message.source.delivery_key
+        queue = self._queues.setdefault(key, deque())
+        queue.append(message)
+        self._held.add(self._event_key(message.event))
+
+        if len(queue) > MAX_QUEUED_PER_CHAT:
+            # The first one may be on its way right now, so drop the one after it.
+            dropped = queue[1]
+            del queue[1]
+            self._drop(dropped.event, f"over {MAX_QUEUED_PER_CHAT} messages are waiting")
+
+        if key not in self._senders:
+            self._senders[key] = asyncio.create_task(self._send_queue(key, queue))
+
+    async def _send_queue(self, key: str, queue: deque[QueuedMessage]) -> None:
+        """Send one chat's messages in order until none is left."""
+        while queue:
+            message = queue[0]
             try:
-                for chunk in chunks:
-                    await channel.reply(chunk, source)
-                return True
+                await self._deliver(message)
             except Exception as e:
-                if attempt < MAX_RETRIES:
-                    backoff_ms = compute_backoff_ms(attempt)
-                    self.logger.warning(
-                        f"Delivery failed (attempt {attempt}/{MAX_RETRIES}), "
-                        f"retrying in {backoff_ms}ms: {e}"
-                    )
-                    await asyncio.sleep(backoff_ms / 1000)
-                else:
-                    self.logger.error(
-                        f"Delivery failed after {MAX_RETRIES} attempts: {e}"
-                    )
-                    return False
-        return False
+                # Not a send error (those are handled inside); the file remains.
+                self.logger.error(f"Delivery bookkeeping failed: {type(e).__name__}: {e}")
+            queue.popleft()
+            self._held.discard(self._event_key(message.event))
+        # No await since the check above, so nothing can have been queued.
+        del self._queues[key]
+        del self._senders[key]
+
+    async def _deliver(self, message: QueuedMessage) -> None:
+        """Send one message, retrying until it is sent, refused or too old."""
+        event = message.event
+        attempt = 0
+        while True:
+            if self._is_expired(event):
+                self._drop(event, "it is too old")
+                return
+            try:
+                await self._send_chunks(message)
+            except PermanentDeliveryError as e:
+                self._drop(event, f"the platform refused it ({e})")
+                return
+            except Exception as e:
+                attempt += 1
+                backoff_ms = compute_backoff_ms(attempt)
+                self.logger.warning(
+                    f"Delivery to {message.channel.platform_name} for session "
+                    f"{event.session_id} failed (attempt {attempt}), "
+                    f"retrying in {backoff_ms}ms: {type(e).__name__}"
+                )
+                await _sleep(backoff_ms / 1000)
+                continue
+            self.logger.info(
+                f"Delivered message to {message.channel.platform_name} "
+                f"for session {event.session_id}"
+            )
+            self.context.eventbus.ack(event)
+            return
+
+    async def _send_chunks(self, message: QueuedMessage) -> None:
+        """Send the parts that were not sent yet, recording each one."""
+        event = message.event
+        while event.delivered_chunks < len(message.chunks):
+            await message.channel.reply(
+                message.chunks[event.delivered_chunks], message.source
+            )
+            event.delivered_chunks += 1
+            if event.delivered_chunks < len(message.chunks):
+                try:
+                    self.context.eventbus.persist_outbound(event)
+                except OSError as e:
+                    # Only a restart right now could repeat the part.
+                    self.logger.error(f"Could not record delivery progress: {e}")
+
+    def _drop(self, event: OutboundEvent, reason: str) -> None:
+        """Give up on a message: log it (never its text) and forget it."""
+        self.logger.error(f"Dropped message for session {event.session_id}: {reason}")
+        self._held.discard(self._event_key(event))
+        self.context.eventbus.ack(event)
+
+    @staticmethod
+    def _event_key(event: OutboundEvent) -> tuple[float, str]:
+        return event.timestamp, event.session_id
+
+    @staticmethod
+    def _is_expired(event: OutboundEvent) -> bool:
+        return time.time() - event.timestamp > MAX_MESSAGE_AGE_SECONDS
 
     @lru_cache(maxsize=10)
     def _get_session_source(self, session_id: str) -> HistorySession | None:
@@ -165,17 +276,24 @@ class DeliveryWorker(SubscriberWorker):
             return None
 
     async def handle_event(self, event: OutboundEvent) -> None:
-        """Handle an outbound message event."""
+        """Queue an outbound message for delivery; never waits for the platform."""
         try:
-            if not event.content.strip():
-                if event.error:
-                    event.content = f"Error: {event.error}"
-                else:
+            if self._event_key(event) in self._held:
+                return
+
+            if self._is_expired(event):
+                self._drop(event, "it is too old")
+                return
+
+            content = event.content
+            if not content.strip():
+                if not event.error:
                     self.logger.info(
                         f"Skipped empty outbound message for session {event.session_id}"
                     )
                     self.context.eventbus.ack(event)
                     return
+                content = f"Error: {event.error}"
 
             session_info = self._get_session_source(event.session_id)
 
@@ -190,22 +308,16 @@ class DeliveryWorker(SubscriberWorker):
                 # No valid delivery source - don't ack, let event be retried
                 return
 
+            channel = self._get_channel(source.platform_name)
+            if channel is None:
+                self.logger.debug(f"No channel for platform {source.platform_name}")
+                return
+
             limit = PLATFORM_LIMITS.get(source.platform_name, float("inf"))
             chunks = chunk_message(
-                event.content,
-                int(limit) if limit != float("inf") else len(event.content),
+                content, int(limit) if limit != float("inf") else len(content)
             )
-
-            channel = self._get_channel(source.platform_name)
-            if channel:
-                success = await self._deliver_with_retry(chunks, source, channel)
-                if not success:
-                    self.logger.error(f"Dropped message for session {event.session_id}")
-
-                self.context.eventbus.ack(event)
-            self.logger.info(
-                f"Delivered message to {source.platform_name} for session {event.session_id}"
-            )
+            self._enqueue(QueuedMessage(event, source, channel, chunks))
 
         except Exception as e:
             self.logger.error(f"Failed to deliver message: {e}")

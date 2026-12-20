@@ -78,7 +78,7 @@ class EventBus(Worker):
 
     async def _dispatch(self, event: Event) -> None:
         """Persist if OUTBOUND, then notify subscribers."""
-        await self._persist_outbound(event)
+        self.persist_outbound(event)
         await self._notify_subscribers(event)
         logger.debug(f"Dispatched {event.__class__.__name__} event")
 
@@ -94,8 +94,8 @@ class EventBus(Worker):
             if isinstance(result, Exception):
                 logger.error(f"Error in event handler: {result}")
 
-    async def _persist_outbound(self, event: Event) -> None:
-        """Persist event to disk (only OUTBOUND events)."""
+    def persist_outbound(self, event: Event) -> None:
+        """Write the event to disk, replacing its earlier state (only OUTBOUND events)."""
         if not isinstance(event, OutboundEvent):
             return
 
@@ -121,22 +121,24 @@ class EventBus(Worker):
             return 0
 
         logger.info(f"Recovering {len(pending_files)} pending events")
-        count = 0
+        events: list[Event] = []
 
         for file_path in pending_files:
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 # Use deserialize_event to handle typed events
-                event: Event = deserialize_event(data)
-                await self._notify_subscribers(event)
-                count += 1
-                logger.debug(f"Recovered event from {file_path.name}")
+                events.append(deserialize_event(data))
             except Exception as e:
                 logger.error(f"Failed to recover {file_path}: {e}")
 
-        logger.info(f"Recovered {count} events")
-        return count
+        # The directory listing has no order; messages in a chat do.
+        events.sort(key=lambda event: event.timestamp)
+        for event in events:
+            await self._notify_subscribers(event)
+
+        logger.info(f"Recovered {len(events)} events")
+        return len(events)
         
     def ack(self, event: Event) -> None:
         """Acknowledge successful delivery, delete persisted event."""

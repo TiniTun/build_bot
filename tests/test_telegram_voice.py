@@ -11,6 +11,7 @@ from telegram.constants import ParseMode
 from telegram.error import NetworkError, RetryAfter, TimedOut
 
 from channel import telegram_channel
+from channel.base import PermanentDeliveryError
 from channel.telegram_channel import TelegramChannel
 from utils.config import Config, TelegramConfig, TelegramVoiceConfig
 
@@ -527,8 +528,9 @@ class ReplyHtmlFallbackTests(unittest.IsolatedAsyncioTestCase):
         channel = self._channel_with_bot(bot)
         source = SimpleNamespace(chat_id="100")
 
-        with self.assertRaises(BadRequest):
+        with self.assertRaises(PermanentDeliveryError) as caught:
             await channel.reply("hello", source)
+        self.assertIsInstance(caught.exception.__cause__, BadRequest)
         self.assertEqual(len(bot.calls), 1)
 
 

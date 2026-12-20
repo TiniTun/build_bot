@@ -35,6 +35,11 @@ class EventSource(ABC):
             return None
         return self._namespace.split("-", 1)[1]
 
+    @property
+    def delivery_key(self) -> str:
+        """Messages to sources with the same key are delivered in order."""
+        return str(self)
+
     @classmethod
     def from_string(cls, s: str) -> "EventSource":
         """Parse string to EventSource using namespace registry."""
@@ -170,6 +175,8 @@ class OutboundEvent(Event):
     """Event for agent responses to deliver to platforms."""
 
     error: str | None = None
+    # Parts of a long message already sent, so a retry continues after them.
+    delivered_chunks: int = 0
 
 
 @dataclass

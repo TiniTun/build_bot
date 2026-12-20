@@ -7,7 +7,15 @@ from collections.abc import Callable, Awaitable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter, TelegramError
+from telegram.error import (
+    BadRequest,
+    ChatMigrated,
+    Forbidden,
+    InvalidToken,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,7 +26,7 @@ from telegram.ext import (
 )
 
 from core.events import EventSource
-from channel.base import Channel
+from channel.base import Channel, PermanentDeliveryError
 from channel.confirmations import (
     ConfirmationPrompt,
     callback_to_command,
@@ -64,6 +72,11 @@ class TelegramEventSource(EventSource):
     @property
     def platform_name(self) -> str:
         return "telegram"
+
+    @property
+    def delivery_key(self) -> str:
+        # One order per chat, whoever in it is being answered.
+        return f"{self._namespace}:{self.chat_id}"
 
 class TelegramChannel(Channel[TelegramEventSource]):
     """Telegram platform implementation using python-telegram-bot."""
@@ -552,9 +565,8 @@ class TelegramChannel(Channel[TelegramEventSource]):
                 # brackets). Rather than fail delivery, resend as plain text.
                 if "parse entities" not in str(e).lower():
                     raise
-                logger.warning(
-                    "Telegram HTML parse failed (%s); resending as plain text", e
-                )
+                # The error quotes the message, so it is not logged.
+                logger.warning("Telegram HTML parse failed; resending as plain text")
                 await self.application.bot.send_message(
                     chat_id=int(source.chat_id),
                     text=text,
@@ -562,6 +574,11 @@ class TelegramChannel(Channel[TelegramEventSource]):
                     reply_markup=reply_markup,
                 )
             logger.debug(f"Sent Telegram reply to {source.chat_id}")
+        except (BadRequest, ChatMigrated, Forbidden, ValueError) as e:
+            # Telegram refused this message or chat (or the chat id is not a
+            # number): the same request will be refused again.
+            logger.error(f"Telegram refused a reply: {e}")
+            raise PermanentDeliveryError(type(e).__name__) from e
         except Exception as e:
             logger.error(f"Failed to send Telegram reply: {e}")
             raise
