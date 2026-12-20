@@ -1,6 +1,7 @@
 """Telegram channel implementation."""
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import logging
 from collections.abc import Callable, Awaitable
@@ -18,8 +19,10 @@ from telegram.error import (
 )
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     MessageHandler,
+    TypeHandler,
     Updater,
     filters,
     ContextTypes,
@@ -51,6 +54,10 @@ VOICE_DOWNLOAD_BACKOFF_SECONDS = 1.0
 TELEGRAM_CONNECT_TIMEOUT_SECONDS = 20.0
 TELEGRAM_READ_TIMEOUT_SECONDS = 30.0
 TELEGRAM_MEDIA_TIMEOUT_SECONDS = 60.0
+
+# Handled update ids kept across restarts. Telegram sends at most 100 updates at
+# once, and only the last batch can still be unconfirmed when polling dies.
+HANDLED_UPDATES_KEPT = 200
 
 
 @dataclass
@@ -100,6 +107,7 @@ class TelegramChannel(Channel[TelegramEventSource]):
         self.application: Application | None = None
         self._running_task: asyncio.Task | None = None
         self._stop_event: asyncio.Event | None = None
+        self._handled_updates: deque[int] = deque(maxlen=HANDLED_UPDATES_KEPT)
 
     def is_allowed(self, source: TelegramEventSource) -> bool:
         """Check if sender is whitelisted."""
@@ -397,6 +405,19 @@ class TelegramChannel(Channel[TelegramEventSource]):
             """
             logger.error("Unhandled Telegram handler error: %s", context.error)
 
+        async def skip_handled(update: Update, context: ContextTypes.DEFAULT_TYPE):
+            """Stop an update that an earlier run of this channel already handled.
+
+            When polling dies, the last updates stay unconfirmed and Telegram
+            sends them again. Exact ids are compared, not "older than the last
+            one": after a week without updates Telegram picks the next id at
+            random, and it may be lower.
+            """
+            if update.update_id in self._handled_updates:
+                logger.info("Skipped a Telegram update that was already handled")
+                raise ApplicationHandlerStop
+            self._handled_updates.append(update.update_id)
+
         async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             """Handle incoming Telegram text message."""
             await self._handle_text_update(update, on_message)
@@ -415,6 +436,7 @@ class TelegramChannel(Channel[TelegramEventSource]):
             """Handle an inline-button (confirmation) click."""
             await self._handle_callback_update(update, on_message)
 
+        self.application.add_handler(TypeHandler(Update, skip_handled), group=-1)
         text_handler = MessageHandler(filters.TEXT, handle_message)
         self.application.add_handler(text_handler)
         voice_handler = MessageHandler(filters.VOICE, handle_voice)

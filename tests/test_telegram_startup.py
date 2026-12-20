@@ -46,7 +46,7 @@ class FakeApplication:
         self.calls: list[str] = []
         self.bot = mock.AsyncMock()
 
-    def add_handler(self, handler) -> None:
+    def add_handler(self, handler, group: int = 0) -> None:
         pass
 
     def add_error_handler(self, handler) -> None:
@@ -206,8 +206,15 @@ class FakeBotApi:
         self.polls = 0
         self.poll_error: Exception | None = None
         self.poll_status = 200
+        self.updates: list[dict] = []  # Unconfirmed, as Telegram keeps them
+        self.reject_after_updates = False
 
-    async def do_request(self, url: str, method: str, **kwargs) -> tuple[int, bytes]:
+    def add_message(self, update_id: int, text: str) -> None:
+        person = {"id": 5, "is_bot": False, "first_name": "user"}
+        message = {"message_id": 1, "date": 1, "chat": {"id": 5, "type": "private"}, "from": person, "text": text}
+        self.updates.append({"update_id": update_id, "message": message})
+
+    async def do_request(self, url: str, method: str, request_data=None, **kwargs) -> tuple[int, bytes]:
         if url.endswith("/getUpdates"):
             self.polls += 1
             await asyncio.sleep(0.01)
@@ -217,7 +224,12 @@ class FakeBotApi:
             if self.poll_status != 200:
                 body = {"ok": False, "error_code": self.poll_status, "description": "Unauthorized"}
                 return self.poll_status, json.dumps(body).encode()
-            return 200, b'{"ok": true, "result": []}'
+            offset = request_data.parameters.get("offset", 0)
+            self.updates = [u for u in self.updates if not 0 < u["update_id"] < offset]
+            if self.updates and self.reject_after_updates:
+                self.reject_after_updates = False
+                self.poll_status = 401
+            return 200, json.dumps({"ok": True, "result": self.updates}).encode()
         if url.endswith("/getMe"):
             user = {"id": 1, "is_bot": True, "first_name": "bot", "username": "bot"}
             return 200, json.dumps({"ok": True, "result": user}).encode()
@@ -260,6 +272,37 @@ class PollingWatchdogTest(unittest.IsolatedAsyncioTestCase):
                 self.api.poll_status = 200
                 self.run_task = asyncio.create_task(self.channel.run(on_message))
                 await self._wait_for_polls(self.api.polls + 2)
+
+    async def test_update_resent_after_a_rejected_poll_is_handled_once(self) -> None:
+        self.run_task.cancel()
+        await asyncio.gather(self.run_task, return_exceptions=True)
+        handled: list[str] = []
+
+        async def remember(message: str, source) -> None:
+            handled.append(message)
+
+        self.run_task = asyncio.create_task(self.channel.run(remember))
+        self.api.add_message(700, "first")
+        self.api.add_message(701, "second")
+        self.api.reject_after_updates = True
+        with self.assertRaises(RuntimeError):
+            await asyncio.wait_for(asyncio.shield(self.run_task), timeout=2)
+        self.assertEqual(handled, ["first", "second"])
+        self.assertEqual(len(self.api.updates), 2)  # Not confirmed: sent again
+
+        self.api.poll_status = 200
+        self.run_task = asyncio.create_task(self.channel.run(remember))
+        await self._wait_for_polls(self.api.polls + 3)
+        self.assertEqual(handled, ["first", "second"])
+
+        # After a week without updates Telegram picks the next id at random. The
+        # library asks with the old offset, so a lower id needs a fresh run.
+        self.run_task.cancel()
+        await asyncio.gather(self.run_task, return_exceptions=True)
+        self.api.add_message(12, "much later")
+        self.run_task = asyncio.create_task(self.channel.run(remember))
+        await self._wait_for_polls(self.api.polls + 3)
+        self.assertEqual(handled, ["first", "second", "much later"])
 
     async def test_network_error_while_polling_does_not_restart(self) -> None:
         application = self.channel.application
