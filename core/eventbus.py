@@ -197,7 +197,14 @@ class EventBus(Worker):
 
         for file_path in pending_files:
             try:
-                loaded.append((file_path, _load_event(file_path)))
+                event = _load_event(file_path)
+                expected_path = self._pending_path(event)
+                if file_path != expected_path:
+                    # ack() finds the file by this name.
+                    if expected_path.exists():
+                        raise ValueError("the same event has another file")
+                    os.replace(file_path, expected_path)
+                loaded.append((expected_path, event))
             except Exception as e:
                 logger.error(f"Failed to recover {file_path}: {e}")
 

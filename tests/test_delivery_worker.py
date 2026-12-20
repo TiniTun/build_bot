@@ -307,6 +307,13 @@ class DeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(logs.output), 4)
         self.assertNotIn(SECRET_TEXT, "".join(logs.output))
 
+    async def test_file_with_an_unexpected_name_is_delivered_once(self) -> None:
+        data = json.dumps(self.event("s1", "renamed").to_dict())
+        (self.path / "pending" / "renamed.json").write_text(data)
+        await self.restart()
+        await self.restart()
+        self.assertEqual((self.telegram.texts(), self.leftovers()), (["renamed"], []))
+
     async def test_message_sent_during_recovery_is_not_repeated(self) -> None:
         one, two = self.event("s1", "one"), self.event("s1", "two")
         await self.stop()
