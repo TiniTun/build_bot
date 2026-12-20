@@ -29,7 +29,7 @@ from telegram.ext import (
 )
 
 from core.events import EventSource
-from channel.base import Channel, PermanentDeliveryError
+from channel.base import Channel, PermanentDeliveryError, TemporaryDeliveryError
 from channel.confirmations import (
     ConfirmationPrompt,
     callback_to_command,
@@ -561,8 +561,10 @@ class TelegramChannel(Channel[TelegramEventSource]):
 
     async def reply(self, content: str, source: TelegramEventSource) -> None:
         """Reply to incoming message."""
-        if not self.application:
-            raise RuntimeError("TelegramChannel not started")
+        # Kept in a local: a restart of the channel may clear it during a send.
+        application = self.application
+        if application is None:
+            raise TemporaryDeliveryError("TelegramChannel not started")
 
         # Replace any "/confirm <id>" / "/reject <id>" instructions with inline
         # buttons so users tap instead of copying commands.
@@ -575,7 +577,7 @@ class TelegramChannel(Channel[TelegramEventSource]):
 
         try:
             try:
-                await self.application.bot.send_message(
+                await application.bot.send_message(
                     chat_id=int(source.chat_id),
                     text=text,
                     parse_mode=ParseMode.HTML,
@@ -589,7 +591,7 @@ class TelegramChannel(Channel[TelegramEventSource]):
                     raise
                 # The error quotes the message, so it is not logged.
                 logger.warning("Telegram HTML parse failed; resending as plain text")
-                await self.application.bot.send_message(
+                await application.bot.send_message(
                     chat_id=int(source.chat_id),
                     text=text,
                     parse_mode=None,
@@ -601,9 +603,9 @@ class TelegramChannel(Channel[TelegramEventSource]):
             # number): the same request will be refused again.
             logger.error(f"Telegram refused a reply: {e}")
             raise PermanentDeliveryError(type(e).__name__) from e
-        except Exception as e:
+        except (TelegramError, OSError) as e:
             logger.error(f"Failed to send Telegram reply: {e}")
-            raise
+            raise TemporaryDeliveryError(type(e).__name__) from e
 
     async def stop(self) -> None:
         """Stop Telegram bot and cleanup."""

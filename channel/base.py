@@ -17,7 +17,15 @@ T = TypeVar("T", bound=EventSource)
 class PermanentDeliveryError(Exception):
     """This message can never be delivered, so retrying it is pointless.
 
-    ``Channel.reply`` raises it; any other exception means "try again later".
+    ``Channel.reply`` raises it when the platform refused the message or the chat.
+    """
+
+
+class TemporaryDeliveryError(Exception):
+    """The platform cannot be reached right now; the message is worth keeping.
+
+    ``Channel.reply`` raises it for outages. ``OSError`` counts as temporary too;
+    any other exception is unexpected and is retried only a few times.
     """
 
 

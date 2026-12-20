@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from channel.base import PermanentDeliveryError
+from channel.base import PermanentDeliveryError, TemporaryDeliveryError
 from core.events import EventSource, OutboundEvent
 from core.history import HistorySession
 from .worker import SubscriberWorker
@@ -50,6 +50,10 @@ BACKOFF_MS = [5000, 25000, 120000, 300000]  # 5s, 25s, 2min, then every 5min
 # A message is retried until it is this old. An answer that is a week late is of
 # no use, and the limit keeps the queue on disk from growing for ever.
 MAX_MESSAGE_AGE_SECONDS = 7 * 24 * 3600
+
+# Errors that are neither an outage nor a refusal (a bug, most likely) would
+# otherwise hold the chat's later messages until the age limit.
+MAX_UNKNOWN_ERRORS = 5
 
 # Messages waiting for one chat; beyond that the oldest waiting one is dropped.
 MAX_QUEUED_PER_CHAT = 200
@@ -170,7 +174,13 @@ class DeliveryWorker(SubscriberWorker):
             del queue[1]
             self._drop(dropped.event, f"over {MAX_QUEUED_PER_CHAT} messages are waiting")
 
-        if key not in self._senders:
+        sender = self._senders.get(key)
+        if sender is not None and sender.done():
+            # A sender removes itself when it ends normally.
+            reason = "cancelled" if sender.cancelled() else repr(type(sender.exception()))
+            self.logger.error(f"Sender ended unexpectedly ({reason}), starting a new one")
+            sender = None
+        if sender is None:
             self._senders[key] = asyncio.create_task(self._send_queue(key, queue))
 
     async def _send_queue(self, key: str, queue: deque[QueuedMessage]) -> None:
@@ -192,6 +202,7 @@ class DeliveryWorker(SubscriberWorker):
         """Send one message, retrying until it is sent, refused or too old."""
         event = message.event
         attempt = 0
+        unknown_errors = 0
         while True:
             if self._is_expired(event):
                 self._drop(event, "it is too old")
@@ -202,12 +213,21 @@ class DeliveryWorker(SubscriberWorker):
                 self._drop(event, f"the platform refused it ({e})")
                 return
             except Exception as e:
+                if isinstance(e, TemporaryDeliveryError):
+                    reason = str(e)  # Set by our channels, never the message
+                else:
+                    reason = type(e).__name__
+                    if not isinstance(e, OSError):
+                        unknown_errors += 1
+                if unknown_errors >= MAX_UNKNOWN_ERRORS:
+                    self._drop(event, f"{unknown_errors} unexpected errors, last {reason}")
+                    return
                 attempt += 1
                 backoff_ms = compute_backoff_ms(attempt)
                 self.logger.warning(
                     f"Delivery to {message.channel.platform_name} for session "
                     f"{event.session_id} failed (attempt {attempt}), "
-                    f"retrying in {backoff_ms}ms: {type(e).__name__}"
+                    f"retrying in {backoff_ms}ms: {reason}"
                 )
                 await _sleep(backoff_ms / 1000)
                 continue
@@ -278,7 +298,9 @@ class DeliveryWorker(SubscriberWorker):
     async def handle_event(self, event: OutboundEvent) -> None:
         """Queue an outbound message for delivery; never waits for the platform."""
         try:
-            if self._event_key(event) in self._held:
+            # Every live event is on disk, so one that is not was sent and acked
+            # while a restarted bus was recovering it.
+            if self._event_key(event) in self._held or not self.context.eventbus.is_pending(event):
                 return
 
             if self._is_expired(event):

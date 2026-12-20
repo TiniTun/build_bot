@@ -3,9 +3,12 @@
 import asyncio
 import json
 import logging
+import math
 import os
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeAlias, TypeVar
 
 from server.worker import Worker
@@ -23,6 +26,29 @@ logger = logging.getLogger(name=__name__)
 
 E = TypeVar("E", bound=Event)
 Handler: TypeAlias = Callable[[Event], Awaitable[None]]
+
+# A write takes milliseconds. An older temporary file was left by a killed process
+# even if its number now belongs to another running one.
+TMP_WRITE_MAX_SECONDS = 3600.0
+
+
+def _is_process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _load_event(path: Path) -> Event:
+    """Read a persisted event; raise if it could not be put in order."""
+    event = deserialize_event(json.loads(path.read_text(encoding="utf-8")))
+    timestamp = event.timestamp
+    if type(timestamp) not in (int, float) or not math.isfinite(timestamp):
+        raise ValueError("timestamp is not a number")
+    return event
 
 
 class EventBus(Worker):
@@ -99,9 +125,8 @@ class EventBus(Worker):
         if not isinstance(event, OutboundEvent):
             return
 
-        filename = f"{event.timestamp}_{event.session_id}.json"
-        final_path = self.pending_dir / filename
-        tmp_path = self.pending_dir / f".tmp.{os.getpid()}.{filename}"
+        final_path = self._pending_path(event)
+        tmp_path = self.pending_dir / f".tmp.{os.getpid()}.{final_path.name}"
 
         data = json.dumps(event.to_dict(), ensure_ascii=False)
         
@@ -114,37 +139,85 @@ class EventBus(Worker):
         os.replace(str(tmp_path), str(final_path))
         logger.debug(f"Persisted event to {final_path}")
 
+    def _pending_path(self, event: Event) -> Path:
+        return self.pending_dir / f"{event.timestamp}_{event.session_id}.json"
+
+    def is_pending(self, event: Event) -> bool:
+        """Whether the event is on disk, that is persisted and not acked yet."""
+        return self._pending_path(event).exists()
+
+    def _finish_interrupted_writes(self) -> None:
+        """Keep or remove the temporary files of processes killed during a write."""
+        for tmp_path in self.pending_dir.glob(".tmp.*.json"):
+            try:
+                # .tmp.<pid>.<final name>
+                _, _, pid, final_name = tmp_path.name.split(".", 3)
+                age = time.time() - tmp_path.stat().st_mtime
+                # Our own writes never overlap with recovery, so an own file is
+                # left over too (the same number from before a reboot).
+                if (
+                    int(pid) != os.getpid()
+                    and age < TMP_WRITE_MAX_SECONDS
+                    and _is_process_alive(int(pid))
+                ):
+                    continue
+                final_path = self.pending_dir / final_name
+                try:
+                    event = _load_event(tmp_path)
+                    # Beside a final file, this one matters only if it knows
+                    # about more sent parts: without it they would be sent again.
+                    keep = not final_path.exists() or getattr(
+                        event, "delivered_chunks", 0
+                    ) > getattr(_load_event(final_path), "delivered_chunks", 0)
+                except Exception as e:
+                    logger.error(
+                        f"Removed unreadable temporary event {tmp_path.name}: {type(e).__name__}"
+                    )
+                    keep = False
+                if keep:
+                    os.replace(tmp_path, final_path)
+                else:
+                    tmp_path.unlink()
+            except (OSError, ValueError) as e:
+                logger.error(f"Could not clean up {tmp_path.name}: {e}")
+
     async def _recover(self) -> int:
         """Recover pending events from previous crash. Returns count recovered."""
-        pending_files = list(self.pending_dir.glob("*.json"))
+        self._finish_interrupted_writes()
+        pending_files = [
+            path
+            for path in self.pending_dir.glob("*.json")
+            if not path.name.startswith(".")
+        ]
         if not pending_files:
             return 0
 
         logger.info(f"Recovering {len(pending_files)} pending events")
-        events: list[Event] = []
+        loaded: list[tuple[Path, Event]] = []
 
         for file_path in pending_files:
             try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                # Use deserialize_event to handle typed events
-                events.append(deserialize_event(data))
+                loaded.append((file_path, _load_event(file_path)))
             except Exception as e:
                 logger.error(f"Failed to recover {file_path}: {e}")
 
         # The directory listing has no order; messages in a chat do.
-        events.sort(key=lambda event: event.timestamp)
-        for event in events:
+        loaded.sort(key=lambda item: item[1].timestamp)
+        count = 0
+        for file_path, event in loaded:
+            # After a restart of the bus alone, a message may get sent meanwhile.
+            if not file_path.exists():
+                continue
             await self._notify_subscribers(event)
+            count += 1
 
-        logger.info(f"Recovered {len(events)} events")
-        return len(events)
-        
+        logger.info(f"Recovered {count} events")
+        return count
+
     def ack(self, event: Event) -> None:
         """Acknowledge successful delivery, delete persisted event."""
-        filename = f"{event.timestamp}_{event.session_id}.json"
-        final_path = self.pending_dir / filename
+        final_path = self._pending_path(event)
 
         if final_path.exists():
             final_path.unlink()
-            logger.debug(f"Acked and deleted {filename}")
+            logger.debug(f"Acked and deleted {final_path.name}")
