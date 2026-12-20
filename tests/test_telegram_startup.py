@@ -1,6 +1,7 @@
 """Tests for TelegramChannel recovery from a failed start (e.g. no network at boot)."""
 
 import asyncio
+import json
 import unittest
 from unittest import mock
 
@@ -22,9 +23,12 @@ class FakeUpdater:
         if self.polling_error is not None:
             raise self.polling_error
         self.running = True
+        # The private attribute of the real Updater that the channel watches.
+        self._Updater__polling_task = asyncio.create_task(asyncio.Event().wait())
 
     async def stop(self) -> None:
         self.running = False
+        self._Updater__polling_task.cancel()
 
 
 class FakeApplication:
@@ -193,6 +197,85 @@ class RealApplicationCleanupTest(unittest.IsolatedAsyncioTestCase):
                 await self.channel.run(on_message)
         self.assertNotIn("secret", str(caught.exception))
         self.assert_cleaned_up()
+
+
+class FakeBotApi:
+    """Answers the real library's HTTP requests; ``get_updates`` sets the polling reply."""
+
+    def __init__(self) -> None:
+        self.polls = 0
+        self.poll_error: Exception | None = None
+        self.poll_status = 200
+
+    async def do_request(self, url: str, method: str, **kwargs) -> tuple[int, bytes]:
+        if url.endswith("/getUpdates"):
+            self.polls += 1
+            await asyncio.sleep(0.01)
+            if self.poll_error is not None:
+                error, self.poll_error = self.poll_error, None
+                raise error
+            if self.poll_status != 200:
+                body = {"ok": False, "error_code": self.poll_status, "description": "Unauthorized"}
+                return self.poll_status, json.dumps(body).encode()
+            return 200, b'{"ok": true, "result": []}'
+        if url.endswith("/getMe"):
+            user = {"id": 1, "is_bot": True, "first_name": "bot", "username": "bot"}
+            return 200, json.dumps({"ok": True, "result": user}).encode()
+        return 200, b'{"ok": true, "result": true}'
+
+
+class PollingWatchdogTest(unittest.IsolatedAsyncioTestCase):
+    """The real Updater must not be able to go deaf without the channel noticing."""
+
+    async def asyncSetUp(self) -> None:
+        self.api = FakeBotApi()
+        patcher = mock.patch.object(HTTPXRequest, "do_request", self._do_request)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.channel = TelegramChannel(TelegramConfig(bot_token="123:secret"))
+        self.run_task = asyncio.create_task(self.channel.run(on_message))
+        await self._wait_for_polls(2)
+
+    async def asyncTearDown(self) -> None:
+        self.run_task.cancel()
+        await asyncio.gather(self.run_task, return_exceptions=True)
+
+    async def _do_request(self, url: str, method: str, **kwargs) -> tuple[int, bytes]:
+        return await self.api.do_request(url, method, **kwargs)
+
+    async def _wait_for_polls(self, count: int) -> None:
+        async with asyncio.timeout(4):
+            while self.api.polls < count:
+                await asyncio.sleep(0.005)
+
+    async def test_rejected_poll_ends_the_run_and_the_next_run_polls_again(self) -> None:
+        for status in (401, 404):
+            with self.subTest(status=status):
+                self.api.poll_status = status
+                with self.assertRaises(RuntimeError) as caught:
+                    await asyncio.wait_for(asyncio.shield(self.run_task), timeout=2)
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertIsNone(self.channel.application)
+
+                self.api.poll_status = 200
+                self.run_task = asyncio.create_task(self.channel.run(on_message))
+                await self._wait_for_polls(self.api.polls + 2)
+
+    async def test_network_error_while_polling_does_not_restart(self) -> None:
+        application = self.channel.application
+        polls = self.api.polls
+        self.api.poll_error = httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+        await self._wait_for_polls(polls + 4)
+        self.assertFalse(self.run_task.done())
+        self.assertIs(self.channel.application, application)
+
+    async def test_requested_stop_is_not_an_error(self) -> None:
+        await self.channel.stop()
+        await asyncio.wait_for(self.run_task, timeout=2)
+
+    async def test_missing_private_attribute_fails_loudly(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "python-telegram-bot"):
+            TelegramChannel._polling_task(object())  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

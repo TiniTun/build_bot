@@ -12,6 +12,7 @@ from telegram.ext import (
     Application,
     CallbackQueryHandler,
     MessageHandler,
+    Updater,
     filters,
     ContextTypes,
 )
@@ -437,11 +438,41 @@ class TelegramChannel(Channel[TelegramEventSource]):
     async def _run_until_stopped(
         application: Application, stop_event: asyncio.Event
     ) -> None:
-        """Run until stop() is called; raise if the updater stops on its own."""
-        while application.updater and not stop_event.is_set():
-            if not application.updater.running:
-                raise RuntimeError("Telegram updater stopped unexpectedly")
-            await asyncio.sleep(1)
+        """Run until stop() is called; raise if polling ends on its own.
+
+        Network errors do not end polling: the library retries them itself.
+        """
+        if application.updater is None:
+            raise RuntimeError("Telegram application has no updater")
+        polling = TelegramChannel._polling_task(application.updater)
+        stop_requested = asyncio.create_task(stop_event.wait())
+        try:
+            await asyncio.wait(
+                (polling, stop_requested), return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            stop_requested.cancel()
+        if stop_event.is_set():
+            return
+        if not polling.cancelled() and (error := polling.exception()) is not None:
+            raise error
+        raise RuntimeError("Telegram polling stopped unexpectedly")
+
+    @staticmethod
+    def _polling_task(updater: Updater) -> asyncio.Task:
+        """The library's background task that fetches updates.
+
+        There is no public way to see that polling died: one 401/404 reply ends
+        this task while ``updater.running`` stays True. Fail loudly if a library
+        upgrade renames the attribute, rather than silently lose the watchdog.
+        """
+        task = getattr(updater, "_Updater__polling_task", None)
+        if not isinstance(task, asyncio.Task):
+            raise RuntimeError(
+                "Cannot watch Telegram polling: this python-telegram-bot version "
+                "has no Updater.__polling_task"
+            )
+        return task
 
     async def _discard_application(self) -> None:
         """Tear down the application, whatever stage of its life it reached.
@@ -469,6 +500,9 @@ class TelegramChannel(Channel[TelegramEventSource]):
         for step in steps:
             try:
                 await step()
+            except InvalidToken:
+                # Stopping an updater whose polling died re-raises its error.
+                logger.warning("Telegram cleanup step failed: bot token rejected")
             except Exception:
                 logger.warning("Telegram cleanup step failed", exc_info=True)
 
